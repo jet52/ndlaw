@@ -31,7 +31,44 @@ AG_CORPUS = {"file": "ag_opinions.db", "alias": "ag", "label": "ND Attorney Gene
 # Modern opinion-number shape: YYYY-<letter>-NN (e.g. 2015-L-12). The letter is
 # the type code (L=Legal, O=Open Records/Meetings, F=Formal). Pre-modern numbers
 # are heterogeneous, so type_code is best-effort.
-_NUM_RE = re.compile(r"\b(\d{2,4})-([A-Za-z])-(\d+)\b")
+#
+# From 2026-SO-20 (September 25, 2026) the AG prints open-records SUMMARY opinions
+# as `YYYY-SO-NN`. They continue the O sequence (2026-O-19, then 2026-SO-20), so a
+# year and number belong to one opinion in one series or the other, and the type
+# is still O. The AG's index lagged and mixed the forms (it listed 2026-SO-20 and
+# -21 as O as late as 2026-11-25). Rows are keyed by the number the opinion prints
+# (JT 2026-11-30), and `twin_number` lets either form find the row.
+_NUM_RE = re.compile(r"\b(\d{2,4})-(SO|[A-Za-z])-(\d+)\b", re.I)
+_TWIN_RE = re.compile(r"(\d{4})-(SO|O)-(\d+)", re.I)
+_TYPE_OF_PREFIX = {"SO": "O"}
+
+
+def twin_number(opinion_number: str) -> str | None:
+    """The other spelling of a modern open-records number: '2026-O-22' ↔
+    '2026-SO-22' (case kept from the input's letters). None for any other shape."""
+    m = _TWIN_RE.fullmatch((opinion_number or "").strip())
+    if not m:
+        return None
+    year, pfx, num = m.groups()
+    other = ("O" if pfx.upper() == "SO" else "SO")
+    if pfx.islower():
+        other = other.lower()
+    return f"{year}-{other}-{num}"
+
+
+def find_opinion(conn: sqlite3.Connection, opinion_number: str, *,
+                 table: str = "ag_opinions", cols: str = "*") -> sqlite3.Row | tuple | None:
+    """The row for an AG opinion number in any form `cite_key` normalizes, falling
+    back to its O/SO twin (`twin_number`) when the form given is not stored."""
+    for num in (opinion_number, twin_number(cite_key(opinion_number))):
+        if not num:
+            continue
+        row = conn.execute(
+            f"SELECT {cols} FROM {table} WHERE cite_key = ? OR opinion_number = ?",
+            (cite_key(num), num)).fetchone()
+        if row:
+            return row
+    return None
 
 
 def resolve_ag_db_path() -> Path:
@@ -82,7 +119,8 @@ def type_code(opinion_number: str, opinion_type: str | None) -> str | None:
     """
     m = _NUM_RE.search(opinion_number or "")
     if m:
-        return m.group(2).upper()
+        code = m.group(2).upper()
+        return _TYPE_OF_PREFIX.get(code, code)
     t = (opinion_type or "").strip()
     if t:
         # "Legal" -> L, "Open Records & Meetings" -> O, "Formal"/"Advisory" -> F/A

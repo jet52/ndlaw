@@ -94,6 +94,10 @@ def _maybe_304(request: Request, etag_key: str) -> Response | None:
 def _html(request: Request, content: str, *, status: int = 200,
           max_age: int = 86400) -> Response:
     key = request.url.path + (f"?{request.url.query}" if request.url.query else "")
+    # header values must be ASCII-safe: a free-text /cite path carries '¶',
+    # '§', or an en dash ('612, 615–16'), which latin-1 header encoding
+    # either mangles or (outside latin-1) cannot encode at all -- a 500
+    key = quote(key, safe="/?=&:;,+@!$'()*")
     not_mod = _maybe_304(request, key)
     if not_mod:
         return not_mod
@@ -772,9 +776,11 @@ def _provision_spec_for_text(text: str):
     """Resolve free text or a short token to a provision spec, or None.
 
     Trailing subdivisions are stripped so a pinpoint reaches its provision
-    ('N.D.R.App.P. 4(a)' -> rule 4). The subdivision is dropped rather than
-    carried as a fragment: provision bodies have no subsection anchors yet, and
-    a fragment that scrolls nowhere is worse than none.
+    ('N.D.R.App.P. 4(a)' -> rule 4). The subdivision is dropped here; the
+    /cite resolver restores it as a fragment for a court rule whose current
+    text anchors it (_rule_fragment). N.D.C.C., N.D.A.C., and Constitution
+    bodies have no subsection anchors, and a fragment that scrolls nowhere is
+    worse than none.
     """
     idx = _short_index()
     t = re.sub(r"\s+", " ", text).strip()
@@ -829,7 +835,7 @@ _ADMIN_CODE_LONG = re.compile(
 # unambiguous on its own; the all-digit AG numbers ('92-9') and every JEAC
 # number ('2019-3') are not, so they resolve only after a naming prefix.
 _APOS = "['’]?"
-_AG_BARE = re.compile(r"^(?:\d{2}|\d{4})-[A-Z]-\d{1,3}$", re.I)
+_AG_BARE = re.compile(r"^(?:\d{2}|\d{4})-(?:SO|[A-Z])-\d{1,3}$", re.I)
 _AG_PREFIXED = re.compile(
     r"^(?:N\.?\s?D\.?\s+)?"
     rf"(?:Op(?:inion)?s?\.?\s+(?:of\s+the\s+)?Att(?:orney|{_APOS}y)\.?\s+Gen(?:eral|\.)?"
@@ -862,8 +868,10 @@ def _document_for_text(text: str) -> str | None:
                        else (jeac_corpus.attach_jeac, "jeac.jeac_opinions"))
         if not attach(conn, read_only=True):
             return None
-        row = conn.execute(f"SELECT opinion_number FROM {tbl} WHERE cite_key=? "
-                           "OR opinion_number=?", (key, num)).fetchone()
+        row = (ag_corpus.find_opinion(conn, num, table=tbl, cols="opinion_number")
+               if kind == "ag" else
+               conn.execute(f"SELECT opinion_number FROM {tbl} WHERE cite_key=? "
+                            "OR opinion_number=?", (key, num)).fetchone())
         return f"/{kind}/{quote(row[0])}" if row else None
     finally:
         conn.close()
@@ -940,6 +948,15 @@ def _resolve_exact(text: str):
     return None
 
 
+_RULE_NUMBER_FIRST = re.compile(
+    r"\bRules?\s+(\d+(?:\.\d+)*)((?:\(\s*[A-Za-z0-9]{1,6}\s*\))*)\s*,\s*"
+    r"(N\.\s?D\.\s?(?:R\.|Sup\.\s?Ct\.|Code)[^,;()]*)")
+# 'N.D.C.C. tit. 12.1' / 'N.D.C.C. title 12.1' / 'N.D.A.C. tit. 75'
+_CODE_TITLE = re.compile(
+    r"\b(N\.\s?D\.\s?C\.\s?C\.|N\.\s?D\.\s?A\.\s?C\.|N\.\s?D\.\s?Admin\.\s?Code)"
+    r"\s+tit(?:le|\.)\s+(\d+(?:\.\d+)?)\b", re.I)
+
+
 def resolve_free_text(q: str):
     """The first citation in free text, as _resolve_exact's tuple, or None.
 
@@ -955,6 +972,23 @@ def resolve_free_text(q: str):
         hit = _resolve_exact(text)
         if hit:
             return hit
+    # the court's own rule form puts the number first: 'Rule 11(b)(1),
+    # N.D.R.Crim.P.' is 'N.D.R.Crim.P. 11(b)(1)'
+    m = _RULE_NUMBER_FIRST.search(q)
+    if m:
+        # the set's name runs to the next delimiter; try it longest first,
+        # cut back at each period ('N.D. Sup. Ct. Admin. R. and …')
+        tail = m.group(3)
+        for end in sorted((i + 1 for i, ch in enumerate(tail) if ch == "."),
+                          reverse=True):
+            hit = _resolve_exact(f"{tail[:end]} {m.group(1)}{m.group(2)}")
+            if hit:
+                return hit
+    m = _CODE_TITLE.search(q)
+    if m:
+        code = ("ndcc" if re.sub(r"[\s.]", "", m.group(1)).upper() == "NDCC"
+                else "ndac")
+        return ("url", f"/{code}/{m.group(2)}")
     tokens = q.split(" ")[:_MAX_SCAN_TOKENS]
     for i in range(len(tokens)):
         for j in range(min(len(tokens), i + _MAX_WINDOW_TOKENS), i, -1):
@@ -988,6 +1022,13 @@ def _document_page(request: Request, kind: str, number: str) -> Response:
         row = conn.execute(
             f"SELECT * FROM {tbl} WHERE opinion_number=? "
             "OR cite_key=?", (number, number)).fetchone()
+        if row is None and kind == "ag":
+            # the O/SO twin of a stored number ('/ag/2026-O-22' for 2026-SO-22,
+            # the form the AG's index used): send it to the stored form
+            twin = ag_corpus.find_opinion(conn, number, table=tbl,
+                                          cols="opinion_number, text_content")
+            if twin is not None and twin["text_content"]:
+                return _redirect(f"/ag/{quote(twin['opinion_number'])}")
         if not row or not row["text_content"]:
             return _not_found(request, f"{kind}/{number}")
         meta = []
@@ -1367,10 +1408,12 @@ def _prov_page(request: Request, name: str, citation: str, canon: str,
         construing = _construing_count(conn, citation)
         try:
             xrefs_out = conn.execute(
-                f"SELECT COUNT(*) FROM {al}.provision_xrefs "
+                f"SELECT COUNT(DISTINCT to_citation) FROM {al}.provision_xrefs "
                 "WHERE version_id=?", (ver["id"],)).fetchone()[0]
         except sqlite3.OperationalError:
             xrefs_out = 0
+        regs_n = (_regs_count(conn, attached, citation)
+                  if name == "ndcc" else 0)
 
         # A NULL start is the court's own gap: its version table dates the
         # page 01/01/0001 (45 rules as of 2026-08-30; CLERK-ERRATA.md).
@@ -1471,7 +1514,7 @@ def _prov_page(request: Request, name: str, citation: str, canon: str,
 <div class="prov">{paras}</div>
 <div class="counts">
   Construed by <a href="{canon}/construing">{construing} opinion{'s' if construing != 1 else ''}</a>
-  · <a href="{canon}/xrefs">{xrefs_out} cross-reference{'s' if xrefs_out != 1 else ''}</a>
+  · <a href="{canon}/xrefs">{xrefs_out} cross-reference{'s' if xrefs_out != 1 else ''}</a>{web_templates.regs_count_link(canon, regs_n)}
 </div>
 {since}
 {history}
@@ -1515,7 +1558,7 @@ def _chapter_referenced_by(conn, attached, citation: str) -> list[tuple[str, str
         al = corpus.CORPORA[name]["alias"]
         try:
             rows = conn.execute(
-                f"""SELECT p.corpus, p.citation
+                f"""SELECT DISTINCT p.corpus, p.citation
                     FROM {al}.provision_xrefs x
                     JOIN {al}.provisions p ON p.id = x.provision_id
                     JOIN {al}.provision_versions v
@@ -1526,6 +1569,143 @@ def _chapter_referenced_by(conn, attached, citation: str) -> list[tuple[str, str
         out += [(r["corpus"], r["citation"]) for r in rows]
     out.sort(key=lambda t: _natkey(t[1]))
     return out
+
+
+# ---------------------------------------------------------------------------
+# Implementing regulations — statute -> the N.D.A.C. rules under it
+# ---------------------------------------------------------------------------
+# Every N.D.A.C. section closes with the agency's own "Law Implemented" and
+# "General Authority" notes; xref_extract stores them as roles on the edge.
+# Read from the statute's side they answer "which rules carry this out".
+# The relation is the AGENCY'S STATEMENT, never a finding that the statute
+# delegates anything, and every page that shows it says so.
+_REG_ROLES = ("implemented", "authority")
+
+
+def _regs_where(citation: str) -> tuple[str, list] | None:
+    """SQL condition on ``x.to_cite_key`` for the edges that name an N.D.C.C.
+    section, or a chapter or any section of it. A chapter's sections are a key
+    RANGE ('ndcc 38-22-' up to 'ndcc 38-22.'): '-' sorts just below '.', so
+    the range holds 38-22-01 and not 38-22.1-01, and stays on the index."""
+    key = corpus.cite_key(citation)
+    if citation.startswith("N.D.C.C. ch. "):
+        sec = "ndcc " + citation[len("N.D.C.C. ch. "):] + "-"
+        return ("(x.to_cite_key = ? OR (x.to_cite_key >= ? AND x.to_cite_key < ?))",
+                [key, sec, sec[:-1] + "."])
+    if citation.startswith("N.D.C.C. § "):
+        return "x.to_cite_key = ?", [key]
+    return None
+
+
+def _regs_available(conn, attached) -> bool:
+    return "admin" in attached and corpus.xrefs_have_role(
+        conn, corpus.CORPORA["admin"]["alias"])
+
+
+def _regs_count(conn, attached, citation: str) -> int:
+    """N.D.A.C. sections in force whose Law Implemented note names this."""
+    cond = _regs_where(citation)
+    if cond is None or not _regs_available(conn, attached):
+        return 0
+    al = corpus.CORPORA["admin"]["alias"]
+    return conn.execute(
+        f"""SELECT COUNT(DISTINCT x.provision_id)
+            FROM {al}.provision_xrefs x
+            JOIN {al}.provisions p ON p.id = x.provision_id AND p.status = 'active'
+            JOIN {al}.provision_versions v
+                 ON v.id = x.version_id AND {corpus.in_force_now('v')}
+            WHERE x.to_corpus = 'ndcc' AND x.role = 'implemented'
+              AND {cond[0]}""", cond[1]).fetchone()[0]
+
+
+def _implementing_regs(conn, attached, citation: str) -> dict[str, list[dict]]:
+    """The N.D.A.C. rules under an N.D.C.C. chapter or section, by role and
+    rolled up by N.D.A.C. chapter: {'implemented': [...], 'authority': [...]}.
+
+    Each group: num, citation, heading, url, total (active sections in that
+    N.D.A.C. chapter) and sections — dicts with citation, url, heading and
+    ``via``, the targets its note names ('N.D.C.C. ch. 38-22')."""
+    out: dict[str, list[dict]] = {r: [] for r in _REG_ROLES}
+    cond = _regs_where(citation)
+    if cond is None or not _regs_available(conn, attached):
+        return out
+    al = corpus.CORPORA["admin"]["alias"]
+    rows = conn.execute(
+        f"""SELECT DISTINCT p.citation, p.heading, x.role, x.to_citation
+            FROM {al}.provision_xrefs x
+            JOIN {al}.provisions p ON p.id = x.provision_id AND p.status = 'active'
+            JOIN {al}.provision_versions v
+                 ON v.id = x.version_id AND {corpus.in_force_now('v')}
+            WHERE x.to_corpus = 'ndcc' AND x.role IN ('implemented', 'authority')
+              AND {cond[0]}""", cond[1]).fetchall()
+    prefix = corpus.NUMBERED_CODES["admin"][0]
+    by: dict[tuple[str, str], dict[str, dict]] = {}
+    for r in rows:
+        num = r["citation"][len(prefix):].rsplit("-", 1)[0]
+        sec = by.setdefault((r["role"], num), {}).setdefault(
+            r["citation"], {"citation": r["citation"],
+                            "url": _prov_url("admin", r["citation"]) or "#",
+                            "heading": r["heading"], "via": []})
+        sec["via"].append(r["to_citation"])
+    totals: dict[str, int] = {}
+    for (role, num), secs in by.items():
+        if num not in totals:
+            totals[num] = conn.execute(
+                f"""SELECT COUNT(*) FROM {al}.provisions
+                    WHERE corpus = 'admin' AND status = 'active'
+                      AND cite_key >= ? AND cite_key < ?""",
+                (f"ndac {num}-", f"ndac {num}.")).fetchone()[0]
+        entry = _chapter_entry("admin", num) or {}
+        out[role].append({
+            "num": num, "citation": f"N.D.A.C. ch. {num}",
+            "heading": entry.get("heading"),
+            "url": _chapter_url("admin", num), "total": totals[num],
+            "sections": sorted(
+                ({**s, "via": sorted(set(s["via"]), key=_natkey)}
+                 for s in secs.values()),
+                key=lambda s: _natkey(s["citation"]))})
+    for role in out:
+        out[role].sort(key=lambda g: _natkey(g["num"]))
+    return out
+
+
+def _chapter_implements(conn, attached, entry: dict) -> dict[str, list[tuple[str, str, int]]]:
+    """The reverse, for an N.D.A.C. chapter page: what its sections' notes
+    name, as {'implemented': [(corpus, citation, n_sections), ...], ...},
+    most-named first."""
+    out: dict[str, list] = {r: [] for r in _REG_ROLES}
+    if entry["corpus"] != "admin" or not _regs_available(conn, attached):
+        return out
+    al = corpus.CORPORA["admin"]["alias"]
+    num = entry["num"]
+    rows = conn.execute(
+        f"""SELECT x.role, x.to_corpus, x.to_citation,
+                   COUNT(DISTINCT x.provision_id) AS n
+            FROM {al}.provision_xrefs x
+            JOIN {al}.provisions p ON p.id = x.provision_id AND p.status = 'active'
+            JOIN {al}.provision_versions v
+                 ON v.id = x.version_id AND {corpus.in_force_now('v')}
+            WHERE x.role IN ('implemented', 'authority')
+              AND p.cite_key >= ? AND p.cite_key < ?
+            GROUP BY x.role, x.to_corpus, x.to_citation""",
+        (f"ndac {num}-", f"ndac {num}.")).fetchall()
+    for r in rows:
+        out[r["role"]].append((r["to_corpus"], r["to_citation"], r["n"]))
+    for role in out:
+        out[role].sort(key=lambda t: (-t[2], _natkey(t[1])))
+    return out
+
+
+def _regs_page(request: Request, conn, attached, citation: str, canon: str,
+               official_url: str) -> Response:
+    """{canon}/regs — every N.D.A.C. section whose notes name the statute."""
+    regs = _implementing_regs(conn, attached, citation)
+    back = (f'<p class="meta"><a href="{canon}">'
+            f"← {html.escape(citation)}</a></p>")
+    title = f"Implementing regulations — {citation}"
+    return _html(request, web_templates.page(
+        title, back + web_templates.render_regs(regs, citation, full=True),
+        h1=title, official_url=official_url, canonical=f"{canon}/regs"))
 
 
 def _chapter_nav_entry(e: dict | None) -> dict | None:
@@ -1851,6 +2031,10 @@ def _chapter_page(request: Request, entry: dict) -> Response:
             construing=_construing_count(conn, entry["citation"]),
             referenced_by=len(_chapter_referenced_by(
                 conn, attached, entry["citation"])),
+            regs=(_implementing_regs(conn, attached, entry["citation"])
+                  if entry["corpus"] == "ndcc" else None),
+            implements=_chapter_implements(conn, attached, entry),
+            prov_link=_prov_link,
             canon=canon,
             title_url=(_title_url(entry["corpus"], entry["title_num"])
                        if entry.get("title_num") else None))
@@ -1903,11 +2087,13 @@ def _chapter_text_page(request: Request, entry: dict) -> Response:
 
 
 def _chapter_sub(request: Request, entry: dict, sub: str) -> Response:
-    """{chapter}/construing (opinions citing the chapter by name) and
-    {chapter}/xrefs (provisions that cite it)."""
+    """{chapter}/construing (opinions citing the chapter by name),
+    {chapter}/xrefs (provisions that cite it) and, for an N.D.C.C. chapter,
+    {chapter}/regs (the N.D.A.C. rules whose notes name it)."""
     if sub == "text":
         return _chapter_text_page(request, entry)
-    if sub not in ("construing", "xrefs"):
+    if sub not in ("construing", "xrefs") and not (
+            sub == "regs" and entry["corpus"] == "ndcc"):
         return _not_found(request, f"{entry['citation']}/{sub}")
     canon = _chapter_url(entry["corpus"], entry["num"])
     citation = entry["citation"]
@@ -1917,6 +2103,9 @@ def _chapter_sub(request: Request, entry: dict, sub: str) -> Response:
             attached = corpus.attach_corpora(conn, read_only=True)
         except sqlite3.Error:
             attached = []
+        if sub == "regs":
+            return _regs_page(request, conn, attached, citation, canon,
+                              _chapter_official(entry))
         back = (f'<p class="meta"><a href="{canon}">'
                 f"← {html.escape(citation)}</a></p>")
         if sub == "construing":
@@ -1969,9 +2158,11 @@ def _chapter_sub(request: Request, entry: dict, sub: str) -> Response:
 
 def _prov_sub(request: Request, name: str, citation: str, canon: str,
               official_fn, sub: str) -> Response:
-    """{canon}/construing (paginated citing opinions) and {canon}/xrefs
-    (outbound + inbound provision cross-refs)."""
-    if sub not in ("construing", "xrefs"):
+    """{canon}/construing (paginated citing opinions), {canon}/xrefs
+    (outbound + inbound provision cross-refs) and, for an N.D.C.C. section,
+    {canon}/regs (the N.D.A.C. rules whose notes name it)."""
+    if sub not in ("construing", "xrefs") and not (
+            sub == "regs" and name == "ndcc"):
         return _not_found(request, f"{canon}/{sub}")
     conn = _conn()
     try:
@@ -1990,6 +2181,9 @@ def _prov_sub(request: Request, name: str, citation: str, canon: str,
         back = (f'<p class="meta"><a href="{canon}">'
                 f"← {html.escape(citation)}</a></p>")
 
+        if sub == "regs":
+            return _regs_page(request, conn, attached, citation, canon,
+                              official_fn(None))
         if sub == "construing":
             total = _construing_count(conn, citation)
             pages = max(1, (total + PAGE_SIZE - 1) // PAGE_SIZE)
@@ -2047,7 +2241,7 @@ def _prov_sub(request: Request, name: str, citation: str, canon: str,
             if cur:
                 try:
                     xrows = conn.execute(
-                        f"""SELECT to_corpus, to_citation, raw_text
+                        f"""SELECT DISTINCT to_corpus, to_citation
                            FROM {al}.provision_xrefs WHERE version_id=?
                            ORDER BY to_citation""",
                         (cur["id"],)).fetchall()
@@ -2066,7 +2260,7 @@ def _prov_sub(request: Request, name: str, citation: str, canon: str,
                 al = alias_by_name[name]
                 try:
                     rows = conn.execute(
-                        f"""SELECT p.corpus, p.citation
+                        f"""SELECT DISTINCT p.corpus, p.citation
                             FROM {al}.provision_xrefs x
                             JOIN {al}.provisions p ON p.id = x.provision_id
                             JOIN {al}.provision_versions v
@@ -2211,12 +2405,14 @@ def _opinion_page(conn, request: Request, row) -> Response:
         official_url=_official_url(row)))
 
 
-def _disambiguation(conn, request: Request, cite: str, rows) -> Response:
+def _disambiguation(conn, request: Request, cite: str, rows,
+                    frags: dict[int, str] | None = None) -> Response:
     items = []
     for r in rows:
         canon = canonical_path(conn, r["id"])
+        frag = (frags or {}).get(r["id"], "")
         items.append(
-            f'<li><a href="{canon}?id={r["id"]}">'
+            f'<li><a href="{canon}?id={r["id"]}{frag}">'
             f'{html.escape(r["case_name"])}</a> '
             f'<span class="meta">({html.escape(r["date_filed"])})</span></li>')
     body = (f"<p>More than one opinion is printed at "
@@ -2598,6 +2794,203 @@ def _data_stamp(db_path) -> str | None:
         return None
 
 
+# ---------------------------------------------------------------------------
+# /cite pinpoints (2026-11-28)
+#
+# A full citation pasted into /cite carries more than the document: its
+# pinpoint, and (for a shared first page) the case name. The resolver turns
+# each into something the reader can use -- a fragment that scrolls to the
+# pinpoint, a choice between opinions printed on one page -- and drops it
+# when it cannot be honored exactly. A wrong anchor is worse than none, so
+# every fragment below is checked against the target document's own anchors.
+# ---------------------------------------------------------------------------
+
+_PARA_PIN = re.compile(r"¶¶?\s*(\d{1,4})")
+_STAR_MARK = re.compile(r"\[(\*\*?)(\d{1,5})\]")
+_STAR_SLACK = 5
+# '510 N.W.2d 612, 616' / '71 N.D. 363, at 365' / '612, 616-17'. The pin may
+# not be followed by a reporter abbreviation, so a parallel cite
+# ('2019 ND 140, 930 N.W.2d 1') or a court-year parenthetical is never read
+# as a page pin; the neutral 'ND' (no periods) is never a page reporter.
+_REPORTER_PIN = re.compile(
+    r"(?<!\d)(\d{1,4})\s+(N\.\s?W\.(?:\s?[23]d)?|N\.\s?D\.)\s+(\d{1,5})"
+    r"\s*,\s*(?:at\s+)?(\d{1,5})(?:\s*[-–]\s*\d{1,5})?(?!\d|\s*(?:N\.?\s?[WD]\b|¶))")
+_PIN_SERIES = {"N.W.": "N.W.", "N.W.2d": "N.W.2d", "N.W.3d": "N.W.3d",
+               "N.D.": "N.D."}
+# words a case name shares with every other case name: no use in telling two
+# opinions on one page apart
+_NAME_STOP = frozenset(
+    "v vs the of in re a an and for matter interest estate state north dakota "
+    "nd n d city county inc co corp llc ltd et al ex rel guardianship "
+    "adoption marriage people united states".split())
+_RULE_SUBDIVS = re.compile(r"((?:\(\s*[A-Za-z0-9]{1,6}\s*\))+)")
+
+
+def _reporter_pins(q: str) -> list[tuple[str, int, int]]:
+    """[(canonical reporter cite, first page, pin page)] for every
+    reporter cite in ``q`` that carries a page pin."""
+    out = []
+    for m in _REPORTER_PIN.finditer(q):
+        series = _PIN_SERIES.get(re.sub(r"\s", "", m.group(2)))
+        if series is None:
+            continue
+        first, pin = int(m.group(3)), int(m.group(4))
+        if pin < first:
+            continue                    # '612, 6' is not a pin to page 6
+        out.append((f"{int(m.group(1))} {series} {first}", first, pin))
+    return out
+
+
+def _star_anchor(text: str, first: int, pin: int) -> str | None:
+    """The star-page anchor for ``pin`` in the reporter whose first page is
+    ``first``, or None. Which marker family ([*N] or [**N]) carries which
+    reporter varies across the corpus (N.W.-only opinions use [*N]; some
+    two-reporter opinions put N.D. pages in [*N] and N.W. pages in [**N]),
+    so the family is identified by its numbering: the one whose first marker
+    falls within a few pages of the cited first page (an opinion that opens
+    mid-page on a shared page can show its first marker two pages on:
+    167 N.W.2d 754 -> [*756]). Both families in range, or a pin with no
+    marker, yields no anchor."""
+    fams: dict[str, set[int]] = {"*": set(), "**": set()}
+    for stars, n in _STAR_MARK.findall(text or ""):
+        fams[stars].add(int(n))
+    hits = [f for f, ns in fams.items()
+            if ns and first <= min(ns) <= first + _STAR_SLACK]
+    if len(hits) != 1 or pin not in fams[hits[0]]:
+        return None
+    return f"star{pin}" if hits[0] == "*" else f"star2-{pin}"
+
+
+def _opinion_fragment(conn, row, q: str) -> str:
+    """'#pN' / '#starN' / '#star2-N' for the pinpoint ``q`` carries, when the
+    opinion has that anchor; '' otherwise. A paragraph pin wins over a page
+    pin (the court's own pinpoint form since 1997)."""
+    text = row["text_content"] or ""
+    m = _PARA_PIN.search(q)
+    if m and f"[¶{int(m.group(1))}]" in text:
+        return f"#p{int(m.group(1))}"
+    mine = {r[0] for r in conn.execute(
+        "SELECT citation FROM citations WHERE opinion_id = ?", (row["id"],))}
+    for cite, first, pin in _reporter_pins(q):
+        if cite in mine:
+            a = _star_anchor(text, first, pin)
+            if a:
+                return f"#{a}"
+    return ""
+
+
+def _name_words(s: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z]+", s.lower())
+            if w not in _NAME_STOP and len(w) > 1}
+
+
+def _narrow_shared(conn, rows, q: str, cite: str):
+    """The one row of a shared reporter page that ``q`` picks out -- by the
+    case name typed before the citation, then by which opinion's pages hold
+    the pin -- or None when ``q`` does not settle it."""
+    cands = list(rows)
+    head = q.split(cite.split(" ")[0], 1)[0] if cite else ""
+    words = _name_words(head)
+    if words:
+        scored = [(len(words & _name_words(r["case_name"] or "")), r)
+                  for r in cands]
+        best = max(n for n, _ in scored)
+        if best:
+            cands = [r for n, r in scored if n == best]
+    if len(cands) > 1:
+        pins = [(first, pin) for c, first, pin in _reporter_pins(q) if c == cite]
+        if pins:
+            first, pin = pins[0]
+            cands = [r for r in cands
+                     if _may_hold_page(r["text_content"], first, pin)]
+    return cands[0] if len(cands) == 1 else None
+
+
+# Under this many characters an opinion with no star markers is taken to sit
+# on its first page and the next (the corpus's unmarked shared-page opinions
+# are one-page memoranda of ~1,500 characters; a printed N.W.2d page holds
+# well over 4,000). A longer unmarked opinion's span is unknown.
+_ONE_PAGE_CHARS = 4000
+
+
+def _may_hold_page(text: str, first: int, pin: int) -> bool:
+    """False only when ``text`` provably does not reach page ``pin``: its
+    star markers for the cited reporter omit the pin, or it is unmarked and
+    too short to run past the page after its first."""
+    text = text or ""
+    if _STAR_MARK.search(text):
+        if _star_anchor(text, first, pin):
+            return True
+        fams = {"*": set(), "**": set()}
+        for stars, n in _STAR_MARK.findall(text):
+            fams[stars].add(int(n))
+        mine = [ns for ns in fams.values()
+                if ns and first <= min(ns) <= first + _STAR_SLACK]
+        # the cited reporter's markers are identified and omit the pin: only
+        # a pin past the last marked page provably lies beyond the opinion
+        # (a pin before the first marker is its unmarked first page; one
+        # between markers is a gap in the paging, not proof)
+        if len(mine) == 1:
+            return pin <= max(mine[0])
+        return True                     # cannot tell which family is ours
+    return not (len(text) < _ONE_PAGE_CHARS and pin >= first + 2)
+
+
+def _opinion_path(conn, oid: int) -> str:
+    """canonical_path, plus '?id=' when that path is itself a shared page
+    (the opinion's primary cite is printed with another opinion's)."""
+    path = canonical_path(conn, oid)
+    row = conn.execute(
+        "SELECT citation FROM citations WHERE opinion_id=? AND is_primary=1",
+        (oid,)).fetchone()
+    if row is not None and conn.execute(
+            "SELECT COUNT(*) FROM citations WHERE citation=?",
+            (row["citation"],)).fetchone()[0] > 1:
+        path += f"?id={oid}"
+    return path
+
+
+def _rule_fragment(citation: str, q: str) -> str:
+    """'#b-1' for 'N.D.R.Crim.P. 11(b)(1)' when the rule's current text
+    carries that subdivision anchor; the deepest anchored prefix of the
+    pinpoint when only that much is anchored ('(b)(1)(Z)' -> '#b-1'); ''
+    when the pinpoint names no anchored subdivision."""
+    from . import rule_subsections
+    num = citation.rsplit(" ", 1)[-1]
+    m = re.search(rf"(?<![\w.]){re.escape(num)}\s*{_RULE_SUBDIVS.pattern}", q)
+    if not m:
+        return ""
+    labels = re.findall(r"\(\s*([A-Za-z0-9]{1,6})\s*\)", m.group(1))
+    conn = _conn()
+    try:
+        try:
+            attached = corpus.attach_corpora(conn, read_only=True)
+        except sqlite3.Error:
+            return ""
+        if "rule" not in attached:
+            return ""
+        al = corpus.CORPORA["rule"]["alias"]
+        prov = _find_provision(conn, al, "rule", citation)
+        if not prov:
+            return ""
+        # the version the page serves by default: current_version_id, else
+        # (a seed without one) the open row -- as _prov_page chooses
+        row = conn.execute(
+            f"""SELECT text_content FROM {al}.provision_versions
+                WHERE provision_id=?
+                ORDER BY (id = ?) DESC, (effective_end IS NULL) DESC,
+                         effective_start DESC LIMIT 1""",
+            (prov["id"], prov["current_version_id"])).fetchone()
+    finally:
+        conn.close()
+    have = set(rule_subsections.anchor_map(row[0] if row else "").values())
+    for n in range(len(labels), 0, -1):
+        a = rule_subsections.path_to_anchor(labels[:n])
+        if a in have:
+            return f"#{a}"
+    return ""
+
+
 def register(mcp, db_path=None) -> None:
     """Attach the web routes to the FastMCP app. Called from server.main()."""
     global _DB_PATH, _STAMP
@@ -2620,7 +3013,8 @@ def register(mcp, db_path=None) -> None:
         if kind == "chapter":
             return _redirect(_chapter_url(val["corpus"], val["num"]))
         if kind == "spec":
-            return _redirect(val[2])
+            frag = _rule_fragment(val[1], q) if val[0] == "rule" else ""
+            return _redirect(val[2] + frag)
         if kind == "url":
             return _redirect(val)
         if kind == "doc":
@@ -2632,8 +3026,15 @@ def register(mcp, db_path=None) -> None:
             if not rows:
                 return _not_found(request, cite)
             if len(rows) > 1:
-                return _disambiguation(conn, request, cite, rows)
-            return _redirect(canonical_path(conn, rows[0]["id"]))
+                row = _narrow_shared(conn, rows, q, cite)
+                if row is None:
+                    return _disambiguation(
+                        conn, request, cite, rows,
+                        {r["id"]: _opinion_fragment(conn, r, q) for r in rows})
+                return _redirect(_opinion_path(conn, row["id"])
+                                 + _opinion_fragment(conn, row, q))
+            return _redirect(canonical_path(conn, rows[0]["id"])
+                             + _opinion_fragment(conn, rows[0], q))
         finally:
             conn.close()
 
@@ -2901,6 +3302,6 @@ def register(mcp, db_path=None) -> None:
         if chapter is not None:
             return _chapter_sub(request, chapter, sub)
         spec = _provision_spec_for_text(token)
-        if spec is not None and sub in ("construing", "xrefs"):
+        if spec is not None and sub in ("construing", "xrefs", "regs"):
             return _prov_sub(request, *spec, sub)
         return _not_found(request, f"{token}/{sub}")

@@ -78,7 +78,8 @@ XREF_SCHEMA = """
         to_citation TEXT NOT NULL,    -- canonical (jetcite normalized) cite
         to_cite_key TEXT NOT NULL,    -- corpus.cite_key(to_citation)
         raw_text TEXT NOT NULL,       -- the reference as printed
-        UNIQUE(version_id, to_citation)
+        role TEXT NOT NULL DEFAULT 'body',  -- body | authority | implemented
+        UNIQUE(version_id, to_citation, role)
     );
     CREATE INDEX IF NOT EXISTS idx_xrefs_version
         ON provision_xrefs(version_id);
@@ -87,6 +88,30 @@ XREF_SCHEMA = """
     CREATE INDEX IF NOT EXISTS idx_xrefs_target
         ON provision_xrefs(to_corpus, to_cite_key);
 """
+
+
+# Where in the citing provision a cross-reference stands (JT 2026-11-30).
+# An N.D.A.C. section closes with two notes the agency writes itself:
+# "General Authority" (the statute it says lets it make rules) and "Law
+# Implemented" (the statute the rule carries out). Those are different
+# relations from a mention in the rule's text, and the question "which rules
+# implement chapter 38-22" is answerable only if the edge says which it is.
+# One target may be cited in more than one place, so the role is part of the
+# key: a rule citing § 28-32-02 in its text and as its general authority
+# holds two rows.
+XREF_ROLES = ("body", "authority", "implemented")
+
+
+def xrefs_have_role(conn: sqlite3.Connection, alias: str = "") -> bool:
+    """True when ``alias``'s provision_xrefs carries the ``role`` column. A
+    corpus DB built before 2026-11-30 does not, and every reader must still
+    serve it: its edges are all of unknown place, read as 'body'."""
+    q = f"{alias}." if alias and alias != "main" else ""
+    try:
+        return any(r[1] == "role" for r in
+                   conn.execute(f"PRAGMA {q}table_info(provision_xrefs)"))
+    except sqlite3.OperationalError:
+        return False
 
 
 # ---------------------------------------------------------------------------

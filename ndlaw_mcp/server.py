@@ -13,6 +13,7 @@ from fastmcp import FastMCP
 from . import (ag_corpus, corpus, corpus_reports, current_since, draftcheck, figures_corpus, jeac_corpus,
                tables_corpus, memo, notes, posted_text, proofread, research, rule_notes, sl_corpus, hist_corpus,
                ndji_corpus)
+from . import defined_terms as defterms
 from .db import DEFAULT_DB_PATH, get_connection
 
 # Public deployments (ndlaw.org) set NDLAW_RATE_NOTE=1 so connected LLM
@@ -1216,9 +1217,12 @@ def verify_quotation(citation: str, quote: str) -> dict:
     """Confirm a quoted passage appears verbatim in a case, with pinpoint ¶.
 
     Locates the quote in the opinion text. Differences in whitespace, curly vs.
-    straight quotes, and dash style are treated as still-verbatim; dropped,
-    changed, or inserted words are flagged with a word-level diff and the
-    closest actual text. Returns the pinpoint paragraph (¶) when the opinion
+    straight quotes, and dash style are treated as still-verbatim. So are the
+    writer's marked alterations: a bracketed letter for a change of case
+    ("[O]nly") and an ellipsis for omitted words, listed in `alterations`.
+    `spacing_differs` marks a match that differs only in spacing, usually a
+    space lost in the stored text. Dropped, changed, or inserted words are
+    flagged with a word-level diff and the closest actual text. Returns the pinpoint paragraph (¶) when the opinion
     carries paragraph markers (generally 1997+ opinions).
 
     Args:
@@ -2906,9 +2910,96 @@ def _inbound_xref_where(as_of_date: str | None) -> tuple[str, list]:
             [as_of_date, corpus.OPEN_ENDED, as_of_date])
 
 
+def _xref_role_sql(conn, alias: str, x: str,
+                   role: str | None) -> tuple[str, str, list]:
+    """(role column expr, ' AND ...' filter, params) for a provision_xrefs
+    read. A corpus DB built before the role column reads as all 'body'."""
+    if not corpus.xrefs_have_role(conn, alias):
+        if role in (None, "body"):
+            return "'body'", "", []
+        return "'body'", " AND 0", []
+    col = f"{x}.role" if x else "role"
+    if role is None:
+        return col, "", []
+    return col, f" AND {col} = ?", [role]
+
+
+def _xref_chapter(conn, alias: str, ckind: str, spec: dict,
+                  citation: str) -> dict | None:
+    """The chapter a citation names, when it names a chapter of a numbered
+    code and not a provision: a chapter has no text, so it has references in
+    and none out."""
+    if ckind not in corpus.NUMBERED_CODES:
+        return None
+    m = re.search(r"\bch(?:s|ap(?:ter)?)?\.?\s*([0-9][0-9.]*(?:-[0-9][0-9.]*)+)\s*$",
+                  citation.strip(), re.I)
+    if not m:
+        return None
+    try:
+        row = conn.execute(
+            f"SELECT citation, chapter_num, heading, status FROM {alias}.chapters "
+            "WHERE corpus = ? AND chapter_key = ?",
+            (ckind, corpus.chapter_key(m.group(1)))).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return dict(row) if row else None
+
+
+def _chapter_xrefs(conn, attached: dict, ckind: str, chapter: dict,
+                   as_of_date: str | None, limit: int,
+                   role: str | None) -> dict:
+    """get_provision_xrefs for a chapter: every provision whose in-force text
+    names the chapter or, in its own count, a section of it."""
+    key = corpus.cite_key(chapter["citation"])
+    prefix = f"{'ndac' if ckind == 'admin' else 'ndcc'} {chapter['chapter_num']}-"
+    where, wparams = _inbound_xref_where(as_of_date)
+    direct: list[dict] = []
+    sections: list[dict] = []
+    for name, al in attached.items():
+        if not _has_xrefs(conn, al):
+            continue
+        rcol, rwhere, rparams = _xref_role_sql(conn, al, "x", role)
+        rows = conn.execute(
+            f"""SELECT DISTINCT p.citation, p.heading, p.status, x.raw_text,
+                       x.to_citation, x.to_cite_key = ? AS direct, {rcol} AS role
+                FROM {al}.provision_xrefs x
+                JOIN {al}.provisions p ON p.id = x.provision_id
+                JOIN {al}.provision_versions v ON v.id = x.version_id
+                WHERE x.to_corpus = ?
+                  AND (x.to_cite_key = ?
+                       OR (x.to_cite_key >= ? AND x.to_cite_key < ?))
+                  AND {where}{rwhere}
+                ORDER BY p.citation""",
+            [key, ckind, key, prefix, prefix[:-1] + "."] + wparams + rparams,
+        ).fetchall()
+        for r in rows:
+            (direct if r["direct"] else sections).append({
+                "corpus": name, "citation": r["citation"],
+                "heading": r["heading"], "status": r["status"],
+                "names": r["to_citation"], "as_printed": r["raw_text"],
+                "role": r["role"]})
+    for lst in (direct, sections):
+        lst.sort(key=lambda e: (e["corpus"], e["citation"]))
+    return {
+        "found": True, "corpus": ckind, "citation": chapter["citation"],
+        "heading": chapter["heading"], "status": chapter["status"],
+        "unit": "chapter", "as_of_date": as_of_date, "role": role,
+        "note": "A chapter has no text of its own, so it has references in "
+                "and none out.",
+        "referenced_by": {"count": len(direct),
+                          "returned": min(limit, len(direct)),
+                          "references": direct[:limit]},
+        "sections_referenced_by": {
+            "count": len(sections), "returned": min(limit, len(sections)),
+            "note": "Provisions naming a section of this chapter.",
+            "references": sections[:limit]},
+    }
+
+
 @mcp.tool()
 def get_provision_xrefs(
     citation: str, as_of_date: str | None = None, limit: int = 50,
+    role: str | None = None,
 ) -> dict:
     """Cross-references between primary-law provisions: what a statute / court
     rule / constitutional / admin-code provision cites, and what cites it.
@@ -2927,13 +3018,27 @@ def get_provision_xrefs(
     — chapters aren't provisions — or a reference to a repealed section) are
     listed with resolved=false rather than dropped.
 
+    Each reference carries a `role`: where in the citing provision it stands.
+    'body' is a mention in the text. An N.D.A.C. section also closes with two
+    notes the agency writes: 'implemented' (its "Law Implemented" note — the
+    statute the rule carries out) and 'authority' (its "General Authority"
+    note — the statute it says lets it make rules). To find the regulations
+    implementing a statute, ask for the N.D.C.C. section or chapter with
+    role='implemented' and read `referenced_by`; a chapter also returns the
+    rules naming any section of it. The role is the agency's statement, not a
+    finding that the statute delegates anything.
+
     Args:
         citation: A statutory, court-rule, constitutional, or admin-code
             reference.
         as_of_date: Optional ISO date (default: current versions).
         limit: Max entries per direction (default 50, max 200).
+        role: Optional filter: 'body', 'implemented' or 'authority'.
     """
     limit = min(limit, 200)
+    if role is not None and role not in corpus.XREF_ROLES:
+        return {"error": f"role must be one of {list(corpus.XREF_ROLES)}, "
+                         f"not {role!r}"}
     spec = research.normalize_authority(citation)
     ckind = KIND_TO_CORPUS.get(spec["kind"])
     if not ckind:
@@ -2946,6 +3051,10 @@ def get_provision_xrefs(
             return {"found": False, "citation": citation, "corpus": ckind,
                     "error": f"The {corpus.CORPORA[ckind]['label']} corpus is "
                              "not installed."}
+        chapter = _xref_chapter(conn, alias, ckind, spec, citation)
+        if chapter is not None:
+            return _chapter_xrefs(conn, attached, ckind, chapter, as_of_date,
+                                  limit, role)
         prov = corpus.lookup_provision_version(
             conn, alias, _best_cite(conn, alias, spec, citation), as_of_date)
         if prov is None:
@@ -2963,16 +3072,19 @@ def get_provision_xrefs(
 
         # ---- outbound: what this version cites ---------------------------
         if _has_xrefs(conn, alias):
+            rcol, rwhere, rparams = _xref_role_sql(conn, alias, "", role)
             rows = conn.execute(
-                f"""SELECT to_corpus, to_citation, to_cite_key, raw_text
-                    FROM {q}provision_xrefs WHERE version_id = ?
+                f"""SELECT to_corpus, to_citation, to_cite_key, raw_text,
+                           {rcol} AS role
+                    FROM {q}provision_xrefs WHERE version_id = ?{rwhere}
                     ORDER BY to_corpus, to_citation""",
-                (prov["id"],),
+                [prov["id"]] + rparams,
             ).fetchall()
             outbound = []
             for r in rows[:limit]:
                 entry = {"corpus": r["to_corpus"], "citation": r["to_citation"],
-                         "as_printed": r["raw_text"], "resolved": False}
+                         "as_printed": r["raw_text"], "role": r["role"],
+                         "resolved": False}
                 tal = attached.get(r["to_corpus"])
                 if tal:
                     trow = conn.execute(
@@ -3002,20 +3114,22 @@ def get_provision_xrefs(
         for name, al in attached.items():
             if not _has_xrefs(conn, al):
                 continue
+            rcol, rwhere, rparams = _xref_role_sql(conn, al, "x", role)
             rows = conn.execute(
-                f"""SELECT DISTINCT p.citation, p.heading, p.status, x.raw_text
+                f"""SELECT DISTINCT p.citation, p.heading, p.status, x.raw_text,
+                           {rcol} AS role
                     FROM {al}.provision_xrefs x
                     JOIN {al}.provisions p ON p.id = x.provision_id
                     JOIN {al}.provision_versions v ON v.id = x.version_id
-                    WHERE x.to_cite_key = ? AND {where}
+                    WHERE x.to_cite_key = ? AND {where}{rwhere}
                     ORDER BY p.citation""",
-                [my_key] + wparams,
+                [my_key] + wparams + rparams,
             ).fetchall()
             total_in += len(rows)
             for r in rows:
                 inbound.append({"corpus": name, "citation": r["citation"],
                                 "heading": r["heading"], "status": r["status"],
-                                "as_printed": r["raw_text"]})
+                                "as_printed": r["raw_text"], "role": r["role"]})
         inbound.sort(key=lambda e: (e["corpus"], e["citation"]))
         result["referenced_by"] = {
             "count": total_in, "returned": min(limit, len(inbound)),
@@ -3072,7 +3186,8 @@ def get_provision_xrefs(
 
 
 @mcp.tool()
-def lookup_authority(citation: str, as_of_date: str | None = None) -> dict:
+def lookup_authority(citation: str, as_of_date: str | None = None,
+                     defined_terms: bool = True) -> dict:
     """Retrieve the text of a ND constitutional, statutory, court-rule, or
     administrative provision — optionally as it read on a specific date.
 
@@ -3110,9 +3225,34 @@ def lookup_authority(citation: str, as_of_date: str | None = None) -> dict:
     section index and the chapter's own construing count (opinions citing the
     chapter as a whole) in place of text and effective dates.
 
+    For an N.D.C.C. section, ``defined_terms`` lists the terms the section uses
+    that the Code defines ELSEWHERE with a reach covering this section (its
+    chapter's or title's definitions section, a definition aimed at it by
+    number, the code-wide definitions of N.D.C.C. § 1-01-49): each with the
+    defining subsection, its reach, the definition text in force on
+    ``as_of_date``, and any "unless the context otherwise requires" qualifier.
+    Read them before giving a term its ordinary meaning (N.D.C.C. § 1-02-02).
+    Three things can ride with an entry. ``deemed``: provisions that put
+    something inside the term for a reach covering this section ("a bicycle ...
+    must be deemed a vehicle", N.D.C.C. § 39-07-01); such a provision is the
+    more specific text and can displace the definition, so read both.
+    ``incorporates``: where the definition points elsewhere for its meaning
+    ("has the meaning provided in section ..."), the definition it points to,
+    as it read on ``as_of_date``; a pointer outside the Code (U.S.C., C.F.R.)
+    is named and not followed. ``via``: the entry is listed because the named
+    term's own definition uses it (one level only). An entry's ``condition``
+    is a clause its definition carries between the term and the verb
+    ("Park", when prohibited, means ...): the definition holds only on that
+    condition, and the match, made by word, cannot tell whether it is met.
+    The list is a floor: definitions in other chapters that may carry over
+    under N.D.C.C. § 1-01-09, and definitions written without quotation
+    marks, are not listed; ``scope_note`` says so.
+
     Args:
         citation: A constitutional, statutory, court-rule, or admin-code reference.
         as_of_date: Optional ISO date; the version in force then (default: current).
+        defined_terms: Include the governing definitions for an N.D.C.C. section
+            (default True); pass False for the section text alone.
     """
     sl_spec = sl_corpus.parse_cite(citation)
     if sl_spec:
@@ -3369,6 +3509,27 @@ def lookup_authority(citation: str, as_of_date: str | None = None) -> dict:
                 warning = ((warning + " " if warning else "")
                            + f"`text` holds {len(blocks)} versions of this section as the code prints "
                              f"them; only the first is in force. See `versions_in_text`.")
+        # Defined terms (JT 2026-11-20 / 12-01): the definitions elsewhere in
+        # the Code whose stated reach covers this section, for the words it
+        # uses. A DB built before the tables existed adds nothing.
+        if ckind == "ndcc" and defined_terms and " § " in row["citation"]:
+            # Where the date asked precedes the earliest captured version, the
+            # text served is that earliest version (with a warning); its
+            # definitions are taken for the same date, not for a date on which
+            # the corpus holds nothing.
+            defs_date = as_of_date
+            start = result.get("effective_start")
+            if as_of_date and start and start > as_of_date:
+                defs_date = start
+            governing = defterms.governing(
+                conn, alias, row["citation"].split(" § ", 1)[1],
+                result.get("text_in_force") or row["text_content"] or "", defs_date)
+            if governing and governing["count"]:
+                if defs_date != as_of_date:
+                    governing["as_of_note"] = (
+                        f"Definitions are those in force on {defs_date}, the start of the earliest "
+                        f"captured version of this section served here, not on {as_of_date}.")
+                result["defined_terms"] = governing
         # Stage 2 (the derived statutes.stage2.db): the loader's date basis
         # and the reader warning it implies (D2). The shipped DBs carry no
         # such columns, and then nothing is added.
@@ -3468,7 +3629,8 @@ def lookup_authority(citation: str, as_of_date: str | None = None) -> dict:
         # cross-link: provision → provision references (where extracted).
         if _has_xrefs(conn, alias):
             result["cross_references"] = conn.execute(
-                f"SELECT COUNT(*) AS n FROM {alias}.provision_xrefs "
+                f"SELECT COUNT(DISTINCT to_citation) AS n "
+                f"FROM {alias}.provision_xrefs "
                 f"WHERE version_id = ?", (row["id"],),
             ).fetchone()["n"]
         # Court rules: the court's explanatory note is served in full by
@@ -4674,11 +4836,7 @@ def lookup_ag_opinion(
     if conn is None:
         return _AG_NOT_INSTALLED
     try:
-        key = ag_corpus.cite_key(opinion_number)
-        row = conn.execute(
-            "SELECT * FROM ag_opinions WHERE cite_key = ? OR opinion_number = ?",
-            (key, opinion_number),
-        ).fetchone()
+        row = ag_corpus.find_opinion(conn, opinion_number)
         if not row:
             return {"found": False, "error": f"No AG opinion matching {opinion_number!r}."}
         result = {"found": True, **_ag_opinion_summary(row), "text_source": _col(row, "text_source")}
@@ -4805,10 +4963,8 @@ def get_court_opinions_citing_ag(opinion_number: str, limit: int = 20) -> dict:
         ).fetchone()
         if not has_cbc:
             return {"error": "Inbound AG edges not built on this DB (run ag_backlink)."}
-        ag_row = conn.execute(
-            "SELECT id, ag_cite FROM ag.ag_opinions WHERE cite_key = ? OR opinion_number = ?",
-            (ag_corpus.cite_key(opinion_number), opinion_number),
-        ).fetchone()
+        ag_row = ag_corpus.find_opinion(conn, opinion_number,
+                                        table="ag.ag_opinions", cols="id, ag_cite")
         if not ag_row:
             return {"found": False, "error": f"No AG opinion matching {opinion_number!r}."}
         rows = conn.execute(

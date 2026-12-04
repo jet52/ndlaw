@@ -8,6 +8,137 @@ repository is the serve-only runtime and its deployment/auto-update tooling.
 Per-release database corrections are summarized in the corresponding GitHub
 Release notes. This repository does not carry the development-correction history.
 
+## v4.3.0 — 2026-12-04
+
+**Statute pages list the regulations that implement them.** Each section of the
+Administrative Code names, in its notes, the Century Code sections it
+implements ("Law Implemented") and the ones that authorize it ("General
+Authority"). Those notes are now read as typed links. A Century Code chapter
+page shows an "Implementing regulations" block, grouped by Administrative Code
+chapter (N.D.C.C. ch. 38-22 lists all 39 sections of N.D.A.C. ch. 43-05-01); a
+section page links its count; `/ndcc/<chapter or section>/regs` lists them in
+full; an Administrative Code chapter page shows the law it implements.
+`get_provision_xrefs` takes `role` (`body`, `authority`, `implemented`) and a
+chapter. The relation is the agency's own statement, and every page says so.
+Citation extraction moves to jetcite 3.1.0, which stops reading an
+Administrative Code chapter written "chapter 43-02-05" as N.D.C.C. ch. 43-02.
+
+**Six Administrative Code sections no longer run on into the next.** In
+N.D.A.C. §§ 33.1-24-02-41, 33.1-24-05-279, 33.1-24-06-13, 33.1-24-08-63,
+75-02-02.1-39 and 45-06-15-13 the stored text carried on past the section's own
+notes into the section that follows. Each now ends where it should. Two of the
+swallowed sections had no entry of their own and are added: N.D.A.C.
+§ 75-02-02.1-39.1 and § 45-06-15-14. The 1991 legislative rules committee
+objections printed under N.D.A.C. §§ 27-02-14-01 and 69-09-07-09 regain their
+heading and the statement naming the rule objected to.
+
+**A Century Code section now comes with the definitions that govern it.**
+`lookup_authority` on an N.D.C.C. section returns `defined_terms`: the terms
+the section uses that the Code defines elsewhere with a reach covering that
+section, whether in its chapter's or title's definitions section, in a
+definition aimed at it by number, or in the code-wide definitions of N.D.C.C.
+§ 1-01-49. Each entry gives the defining subsection, its reach, the definition
+as it read on the `as_of_date`, and any "unless the context otherwise
+requires" clause, which is shown and not resolved. N.D.C.C. § 12.1-20-03, for
+example, now arrives with "sexual act" and "sexual contact" from § 12.1-20-02
+and "offense", "actor" and "serious bodily injury" from § 12.1-01-04. The
+entry also carries three things where they exist. Provisions that put
+something inside the term for that section come with it: N.D.C.C. § 39-08-01
+(driving under the influence) returns the title's definition of "vehicle",
+which excepts devices moved by human power, together with N.D.C.C. § 39-07-01,
+which deems a bicycle a vehicle for that chapter (*City of Lincoln v.
+Johnston*, 2012 ND 139). A definition that points elsewhere ("has the meaning
+provided in section ...") is followed to the text it points to, as that read
+on the date asked. And a term that a listed definition itself uses is listed
+too, one level deep, unless it is defined for the whole code. Where a
+definition holds only on a condition stated between the term and the verb
+("Park", when prohibited, means ...), the clause is returned as `condition`;
+the match is made by word and cannot tell whether the condition is met. If the
+date asked is earlier than the oldest text held for the section, the
+definitions are those in force when that oldest text took effect, and
+`as_of_note` says so. The
+list is a floor: definitions written without quotation marks are not yet
+indexed, and a definition from another chapter that may carry over under
+N.D.C.C. § 1-01-09 is not listed. Pass `defined_terms=false` for the text
+alone.
+
+**Opinion text.** Century Code section numbers in opinions reported in 141 to
+324 N.W.2d (about 1966 to 1982) are set with the en rule the reporter prints
+(`§ 24–01–22.1`, `ch. 28–32`): 16,961 section numbers and 2,251 chapter
+numbers had been stored with em dashes or hyphens, depending on the source.
+Citation links are unchanged but for one false link to N.D.R.Civ.P. 27, removed.
+Words that a reporter page break split after a hyphen are closed up at 287
+places, 69 of them misread fragments (`con- [*468] elude`) corrected from the
+Court's own archived page or slip opinion.
+
+**Administrative Code forms and notices regain their capital-letter lines.**
+Lines printed entirely in capitals had been dropped from the Administrative
+Code text: form titles ("FORM A", "ITEM 1. METHOD OF ACQUISITION"), appendix
+headings, required warnings and notices, and the ends of sentences that
+happened to wrap onto an all-capitals line. 787 lines are restored in 118
+sections, each at its place in the chapter as published. Lines inside
+multi-column tables (most of them in the Medicare supplement benefit charts,
+N.D.A.C. § 45-06-01.1-14) are not yet restored.
+
+**Tax acts that reach back keep the Legislative Council's date.** Where the
+Council's list dates an act before it was approved, the Century Code history
+uses the act's own default date instead, but only when the act has no clause
+reaching back. Clauses such as "this Act is retroactively effective" and
+"effective for the 2009 tax year" were not being read, so 13 sections had been
+dated August 1 instead of the Council's January 1 (S.L. 2001, ch. 510; S.L.
+2015, ch. 456). They are corrected, and seven sections whose acts have no such
+clause now date to August 1. Where an act reaches back, its clause is shown
+beside the date.
+
+**Attorney General summary opinions keep the number they print.** Since
+September 2026 the Attorney General numbers open-records summary opinions
+`2026-SO-NN`. Eight of them had been stored as `2026-O-20` … `2026-O-27`, the form
+the office's index used; they are now `2026-SO-20` … `2026-SO-27`. The old form
+still finds them: `lookup_ag_opinion("2026-O-22")` answers with 2026-SO-22, and
+`/ag/2026-O-22` redirects. Three new summary opinions, 2026-SO-28 to -30 (issued
+November 23, 2026), are added, read against their page images.
+
+**The Century Code moves to the November 24, 2026 export.** Two sections
+changed. N.D.C.C. § 23.1-08-09 now carries the amendment of S.L. 2023, ch. 254,
+§ 2 (solid waste permits are transferable). That amendment took effect on a
+certification whose date is not published, so the new text is dated to the first
+compiled code that prints it, November 24, 2026, and says so; a dated lookup
+before then returns the old text. N.D.C.C. § 32-46.1-01 takes the Legislative
+Council's correction of "asbsestos" to "asbestos".
+
+**An Attorney General letter opinion that stored one page of four is whole.**
+N.D. Op. Att'y Gen. 2022-L-04 (the Professional Health Program and the
+open-records law) had only its third page: the official PDF carries the other
+three as images. The question, the holding and the conclusion are restored from
+those images. In the opinions, four 2019 opinions that still stored one line for
+each printed line are set in paragraphs (2019 ND 56, 84, 94, 95; the dissent's
+footnotes in 2019 ND 94 are now footnotes), forty line-end hyphens in 2026
+opinions are closed up (`pre- dispositional` to `pre-dispositional`), and five
+citations that a converter had left in escaped form are restored in 2023 ND 23,
+2023 ND 207 and 2024 ND 7.
+
+**The Century Code is current to the Legislative Council's December 1 export,
+and an expired section keeps its text.** N.D.C.C. §§ 54-07-14 (boards review
+task force) and 61-03-26 (water well contractors advisory board) expired after
+December 1, 2026, under S.L. 2025, ch. 479, § 42. Each now reads "Expired under
+S.L. 2025, ch. 479, § 42." from December 2, and a lookup for an earlier date
+returns the text that was in force. The same is now true of § 11-11-70, which
+expired after July 31, 2025: a date inside its two years had returned the
+"Expired" line. Section 49-01-12.1 prints one subsection to a line; its words
+did not change.
+
+**Three court rules no longer show superseded text as current.** N.D.R.Ct. 6.5
+(masters) was repealed; it had been shown as in force. N.D.R. Proc. R. 17 and
+N.D.R. Local Ct. Pr. 15 had shown their 1990 citation sentences, which the court
+replaced; each now shows the current sentence, and a lookup for a date before
+August 1, 1998 returns the old one. The court's site gives no effective date for
+any of the three current texts, so each date is taken from the date the court
+gives for the end of the text before it, and each is marked "Effective date
+inferred, not verified." Two administrative rules the court's own headings mark
+as repealed now show that status: N.D. Sup. Ct. Admin. R. 18 (repealed January
+1, 2006) and Admin. R. 30.1 (in force January 1, 1991, to April 13, 1994, when
+Admin. R. 36 repealed it).
+
 ## v4.2.0 — 2026-11-25
 
 **Attorney General opinions read as documents.** The text of an Attorney General

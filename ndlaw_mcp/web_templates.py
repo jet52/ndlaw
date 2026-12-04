@@ -1465,10 +1465,118 @@ def browse_nav(prev: dict | None, nxt: dict | None) -> str:
     return f'<p class="pager">{" · ".join(parts)}</p>' if parts else ""
 
 
+# How many groups a chapter page lists before it sends the reader to /regs,
+# and how many N.D.A.C. chapters /regs opens out section by section. Chapter
+# 28-32 is named as general authority by most of the Administrative Code; a
+# page listing those eleven thousand sections helps nobody.
+_REGS_INDEX_CAP = 8
+_REGS_DETAIL_CAP = 60
+
+_REGS_HEAD = {
+    "implemented": (
+        "Implementing regulations",
+        "N.D.A.C. rules whose <em>Law Implemented</em> note names {what}. "
+        "The note is the agency’s own statement of what the rule carries out."),
+    "authority": (
+        "Rules citing this as general authority",
+        "N.D.A.C. rules whose <em>General Authority</em> note names {what}. "
+        "The note is the agency’s own statement of its rulemaking power."),
+}
+
+
+def regs_count_link(canon: str, n: int) -> str:
+    """' · N implementing regulations' for a counts line, or '' at zero."""
+    if not n:
+        return ""
+    return (f'\n  · <a href="{canon}/regs">{n} implementing '
+            f'regulation{"" if n == 1 else "s"}</a>')
+
+
+def render_regs(regs: dict[str, list[dict]], citation: str, *,
+                full: bool, canon: str | None = None) -> str:
+    """The N.D.A.C. rules under a statute, Law Implemented first and General
+    Authority second, each rolled up by N.D.A.C. chapter.
+
+    ``full``: the /regs page (every group, sections opened out); otherwise
+    the block on a chapter page (the first few groups and a link onward)."""
+    what = ("this chapter or a section of it"
+            if citation.startswith("N.D.C.C. ch. ") else "this section")
+    parts = []
+    for role in ("implemented", "authority"):
+        groups = regs.get(role) or []
+        if not groups:
+            continue
+        head, blurb = _REGS_HEAD[role]
+        nsec = sum(len(g["sections"]) for g in groups)
+        shown = groups if full else groups[:_REGS_INDEX_CAP]
+        detail = full and len(groups) <= _REGS_DETAIL_CAP
+        items = []
+        for g in shown:
+            n = len(g["sections"])
+            line = (f'<a href="{html.escape(g["url"])}">'
+                    f'{html.escape(g["citation"])}</a>')
+            if g.get("heading"):
+                line += f' — {html.escape(g["heading"])}'
+            line += (f' <span class="meta">· {n} of {g["total"]} '
+                     f'section{"" if g["total"] == 1 else "s"}</span>')
+            if detail:
+                rows = "".join(
+                    f'<li><a href="{html.escape(s["url"])}">'
+                    f'{html.escape(s["citation"])}</a>'
+                    + (f' — {html.escape(s["heading"])}' if s["heading"] else "")
+                    + f' <span class="meta">· names '
+                      f'{html.escape(", ".join(s["via"]))}</span></li>'
+                    for s in g["sections"])
+                line = (f"<details><summary>{line}</summary>"
+                        f'<ul class="candidates">{rows}</ul></details>')
+            items.append(f"<li>{line}</li>")
+        more = ""
+        if not full and canon:
+            label = (f"all {len(groups)} N.D.A.C. chapters"
+                     if len(groups) > len(shown) else "section by section")
+            more = f' <a href="{canon}/regs">{label} →</a>'
+        parts.append(
+            f"<h2>{head}</h2>"
+            f'<p class="meta">{blurb.format(what=what)} {nsec} '
+            f'section{"" if nsec == 1 else "s"} in {len(groups)} '
+            f'N.D.A.C. chapter{"" if len(groups) == 1 else "s"}.{more}</p>'
+            f'<ul class="candidates">{"".join(items)}</ul>')
+    if full and not parts:
+        parts.append('<p class="meta">No N.D.A.C. rule in force names '
+                     f"{what} in its Law Implemented or General Authority "
+                     "note.</p>")
+    return "".join(parts)
+
+
+def render_implements(implements: dict[str, list[tuple[str, str, int]]],
+                      prov_link) -> str:
+    """For an N.D.A.C. chapter page: what its sections' notes name."""
+    lines = []
+    for role, label in (("implemented", "Law implemented"),
+                        ("authority", "General authority")):
+        targets = implements.get(role) or []
+        if not targets:
+            continue
+        bits = [f'{prov_link(c, cite)} <span class="meta">({n})</span>'
+                for c, cite, n in targets[:12]]
+        if len(targets) > 12:
+            bits.append(f'<span class="meta">and {len(targets) - 12} more</span>')
+        lines.append(f"<strong>{label}:</strong> " + ", ".join(bits))
+    if not lines:
+        return ""
+    return ('<p class="counts">' + "<br>".join(lines)
+            + '<br><span class="meta">As the agency states in each section’s '
+              "notes; the number is how many sections of this chapter name "
+              "it.</span></p>")
+
+
 def render_chapter_index(entry: dict, sections: list[dict], *,
                          prev: dict | None, nxt: dict | None,
                          construing: int, referenced_by: int,
-                         canon: str, title_url: str | None = None) -> str:
+                         canon: str, title_url: str | None = None,
+                         regs: dict | None = None,
+                         implements: dict | None = None,
+                         prov_link=None) -> str:
     """Body for a chapter page: what the chapter contains, and where it sits.
 
     ``sections``: dicts with num, url, heading, status. ``entry``: the indexed
@@ -1501,6 +1609,10 @@ def render_chapter_index(entry: dict, sections: list[dict], *,
         counts.append(f'<a href="{canon}/text">full text of all '
                       f'{len(sections)} sections</a>')
     parts.append(f'<div class="counts">{" · ".join(counts)}</div>')
+    if implements and prov_link:
+        parts.append(render_implements(implements, prov_link))
+    regs_block = (render_regs(regs, entry["citation"], full=False, canon=canon)
+                  if regs else "")
 
     if sections:
         rows = []
@@ -1523,6 +1635,7 @@ def render_chapter_index(entry: dict, sections: list[dict], *,
         parts.append('<p class="meta">No sections are recorded for this '
                      'chapter in this corpus.</p>')
 
+    parts.append(regs_block)
     parts.append(browse_nav(prev, nxt))
     parts.append(_BULK_DATA_LINE)
     return "".join(parts)

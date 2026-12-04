@@ -96,6 +96,14 @@ def sentence(stamp: dict | None, today: date | None = None) -> str | None:
         return (f"Current text took effect on a certification its act requires ({acts}); "
                 f"the date is not compiled. {_CAVEAT}")
     when = fmt_date(eff)
+    if basis == "contingent-undated":
+        # D4 applied to a stamp (JT 2026-11-30): the act took effect on a certification whose
+        # date is not published; the date given is the first capture showing the text
+        lo = stamp.get("window_lo") or ""
+        since = f"; it still printed the earlier text on {fmt_date(f'{lo[:4]}-{lo[4:6]}-{lo[6:8]}')}" if lo else ""
+        return (f"Current text took effect on a certification its act requires ({acts}); the date "
+                f"of the certification is not published. The code first prints this text on "
+                f"{when}{since}. {_CAVEAT}")
     if basis.startswith("stated-deferred") and "; " in acts:
         # a later act set the date of an earlier act's text: name the one that wrote the words
         src, setter = acts.split("; ", 1)
@@ -174,7 +182,8 @@ def opinion_relation(stamp: dict | None, date_filed: str | None) -> str:
     if kind == "unchanged":
         # no act 1997-2026 names it: the same words since at least 1997
         return "current" if filed >= "1997-01-01" else "unknown"
-    if kind in ("act", "directive") and eff and not (stamp["basis"] or "").startswith("stated-deferred-or-earlier"):
+    if kind in ("act", "directive") and eff and not (stamp["basis"] or "").startswith("stated-deferred-or-earlier") \
+            and stamp["basis"] != "contingent-undated":
         return "current" if filed >= eff else "earlier"
     # no exact date (reviser change, undated certification, an outer bound): the
     # capture window brackets the change

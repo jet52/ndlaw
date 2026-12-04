@@ -718,6 +718,116 @@ def _notation_view(text: str) -> tuple[str, list[int]]:
     return "".join(out), idx
 
 
+# --- a writer's sanctioned alterations (Bluebook R5.2, R5.3) ----------------
+#
+# A quotation in a draft is not always a copy of the source. Two alterations
+# are conventions rather than misquotes, and each leaves a mark the matcher
+# can read: a bracketed letter records a change of case ("[O]nly" for the
+# source's "only", or the reverse), and an ellipsis records an omission.
+# Without this, a correct quotation came back verbatim=false at similarity
+# 0.98 and a reader who did not open the diff reported a misquote.
+
+_BRACKET_LETTER = re.compile(r"\[([A-Za-z])\](?=[A-Za-z’'])")
+# ". . ." / ". . . ." / "..." / "…", optionally bracketed.
+_ELLIPSIS = re.compile(
+    r"\s*\[?\s*(?:…|\.(?:[ \u00a0]?\.){2,3})\s*\]?\s*")
+_GAP, _CASE = "\ue000", "\ue001"   # private-use placeholders, never in text
+# The longest stretch an ellipsis may stand for. Generous (a paragraph or two)
+# and still bounded, so two literal fragments from different parts of an
+# opinion are not joined into one "quotation".
+_MAX_OMISSION = 2500
+
+
+def _alteration_regex(quote: str) -> tuple[str, list[str]] | None:
+    """Pattern for a quote that carries bracketed-letter or ellipsis marks.
+
+    Returns ``(pattern, kinds)``, or None when the quote carries neither (or
+    is nothing but marks)."""
+    kinds: list[str] = []
+    q = quote
+    if _BRACKET_LETTER.search(q):
+        kinds.append("bracketed capitalization")
+        q = _BRACKET_LETTER.sub(lambda m: _CASE + m.group(1), q)
+    # an ellipsis at either end omits nothing the matcher needs to span
+    trimmed = re.sub(
+        rf"^(?:{_ELLIPSIS.pattern})+|(?:{_ELLIPSIS.pattern})+$", "", q)
+    if trimmed != q or _ELLIPSIS.search(trimmed):
+        kinds.append("ellipsis")
+    q = _ELLIPSIS.sub(_GAP, trimmed)
+    if not kinds or len(re.findall(r"[A-Za-z]{2,}", q)) < 3:
+        return None
+    pattern = _build_quote_regex(q)
+    pattern = re.sub(
+        _CASE + r"([A-Za-z])",
+        lambda m: (f"(?:\\[[{m.group(1).upper()}{m.group(1).lower()}]\\]"
+                   f"|[{m.group(1).upper()}{m.group(1).lower()}])"),
+        pattern)
+    pattern = pattern.replace(_GAP, rf"\s*[\s\S]{{0,{_MAX_OMISSION}}}?\s*")
+    return pattern, kinds
+
+
+def _squeeze_view(text: str) -> tuple[str, list[int]]:
+    """``text`` with all whitespace removed, plus an offset map (as
+    ``_notation_view``: ``idx[i]`` is the original offset of character ``i``,
+    and ``idx[len]`` the original length)."""
+    out, idx = [], []
+    for i, ch in enumerate(text):
+        if not ch.isspace():
+            out.append(ch)
+            idx.append(i)
+    idx.append(len(text))
+    return "".join(out), idx
+
+
+def _tolerant_match(text: str, quote: str, struct: dict) -> dict | None:
+    """The two tiers between an exact match and the fuzzy fallback.
+
+    1. The writer's sanctioned alterations (above): matched, reported as
+       verbatim, and listed in ``alterations``.
+    2. Spacing only: the quote and the stored text agree character for
+       character once whitespace is ignored. The stored text sometimes loses a
+       space in conversion ("54(b)certification"); the words are the court's,
+       so the quotation is verbatim and ``spacing_differs`` says why the plain
+       search missed.
+
+    Both run on the notation-stripped view, so a star page or paragraph marker
+    inside the passage does not defeat them. Offsets are mapped back to
+    ``text``."""
+    view, idx = _notation_view(text)
+    clean = _NOTATION.sub("", quote) or quote
+
+    def result(start: int, end: int, **extra) -> dict:
+        res = {"found": True, "verbatim": True,
+               "char_start": start, "char_end": end,
+               "matched_text": text[start:end]}
+        res.update(extra)
+        res.update(locate_structure(text, start, struct))
+        return res
+
+    alt = _alteration_regex(clean)
+    if alt:
+        pattern, kinds = alt
+        m = re.search(pattern, view)
+        if m:
+            note = ("Matches the opinion with the writer's marked alterations: "
+                    + " and ".join(kinds) + ".")
+            return result(idx[m.start()], idx[m.end()], alterations=kinds,
+                          note=note)
+
+    squeezed, sidx = _squeeze_view(view)
+    needle = "".join(clean.split())
+    if len(needle) >= 12:
+        m = re.search(_build_quote_regex(needle), squeezed)
+        if m:
+            start, end = idx[sidx[m.start()]], idx[sidx[m.end() - 1]] + 1
+            return result(
+                start, end, spacing_differs=True,
+                note="Matches the opinion word for word; only the spacing "
+                     "differs, which usually means a space was lost in the "
+                     "stored text.")
+    return None
+
+
 def locate_quote(text: str, quote: str) -> dict:
     """Locate ``quote`` within ``text``.
 
@@ -727,6 +837,12 @@ def locate_quote(text: str, quote: str) -> dict:
     carries ``closest_text``, ``paragraph``, ``similarity``, and a word-level
     ``differences`` diff. ``case_mismatch`` flags a match that differs only in
     capitalization.
+
+    Two further cases are still verbatim. A quote carrying the writer's
+    marked alterations (a bracketed letter for a change of case, an ellipsis
+    for an omission) matches with ``alterations`` listing them. A quote that
+    agrees with the stored text except for spacing matches with
+    ``spacing_differs`` set.
 
     Storage notation is transparent: a quotation that spans a star page,
     footnote call, paragraph marker, italic run or redline sigil still
@@ -751,6 +867,8 @@ def locate_quote(text: str, quote: str) -> dict:
         res["note"] = "Matches except for capitalization."
         return res
 
+    tolerant = _tolerant_match(text, quote, struct)
+
     view, idx = _notation_view(text)
     if view != text:
         for flags, verbatim in ((0, True), (re.IGNORECASE, False)):
@@ -766,10 +884,12 @@ def locate_quote(text: str, quote: str) -> dict:
                     res["case_mismatch"] = True
                     res["note"] = "Matches except for capitalization."
                 return res
+        if tolerant:
+            return tolerant
         res = _fuzzy(view, _NOTATION.sub("", quote) or quote, struct,
                      idx=idx, orig=text)
         return res
-    return _fuzzy(text, quote, struct)
+    return tolerant or _fuzzy(text, quote, struct)
 
 
 def _hit(text: str, m: re.Match, verbatim: bool, struct: dict) -> dict:

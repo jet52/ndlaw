@@ -495,6 +495,31 @@ def _last_commit(repo: Path, relpath: str) -> tuple[str | None, str | None]:
     return sha, iso[:10]
 
 
+# Subject marker the rules-scraper writes on a version whose effective date is
+# INFERRED: the court's version table dates the current text 01/01/0001 after
+# a closed dated history, and the date given is the prior version's Obsolete
+# Date (JT 2026-12-04; N.D.R.Ct. 6.5, N.D.R. Proc. R. 17, N.D.R. Local Ct.
+# Pr. 15). The subject survives in ``amendments.raw``, which is how a restamp
+# knows to keep the flag in front of the note slice.
+INFERRED_MARK = "date inferred"
+
+
+def inferred_date_flag(iso: str) -> str:
+    """The sentence a reader must see beside an inferred effective date."""
+    return ("Effective date inferred, not verified. The court's version table gives "
+            "no effective date for this text (it shows 01/01/0001); "
+            f"{human_date(iso)} is the obsolete date the table gives for the text "
+            "before it.")
+
+
+def flag_inferred(text: str, iso: str, inferred: bool) -> str:
+    """``text`` with the inferred-date flag in front when ``inferred``."""
+    if not inferred:
+        return text
+    flag = inferred_date_flag(iso)
+    return text if text.startswith(flag) else f"{flag}\n\n{text}"
+
+
 def restamp(conn, pid: int, paras: list[Para], *, apply: bool) -> int:
     """Set every dated version's authority text from the note. Returns the
     number of versions whose text changed."""
@@ -504,7 +529,9 @@ def restamp(conn, pid: int, paras: list[Para], *, apply: bool) -> int:
             "WHERE provision_id = ? AND effective_start IS NOT NULL", (pid,)):
         text = slice_for_date(paras, v["effective_start"])
         cur_am = conn.execute(
-            "SELECT authority FROM amendments WHERE version_id = ?", (v["id"],)).fetchone()
+            "SELECT authority, raw FROM amendments WHERE version_id = ?", (v["id"],)).fetchone()
+        text = flag_inferred(text, v["effective_start"],
+                             bool(cur_am) and INFERRED_MARK in (cur_am["raw"] or "").lower())
         if (v["source_authority"] or "") == text and (
                 cur_am is None or (cur_am["authority"] or "") == text):
             continue
