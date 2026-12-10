@@ -1,3 +1,16 @@
+# Meta's AI crawler, named in its own group (JT 2026-12-09). It read the
+# group below (2026-11-26, 11-28) and crawled every content page anyway.
+# That group's only Allow uses `$`, a nonstandard extension: a parser that
+# drops the `$` reads `Allow: /`, which ties with `Disallow: /` and, under the
+# usual longest-match rule, wins. A plain Disallow leaves no such reading.
+# The server refuses this agent regardless (deploy/ndlaw-ua-block.conf).
+# Meta's second crawler (JT 2026-12-10): `meta-webindexer/1.1` at the end of a
+# browser UA, from the same 57.141.0.0/16. ~500 pages an hour from 12-10
+# 09:00Z, never fetching robots.txt. Named here for the same reason.
+User-agent: meta-externalagent
+User-agent: meta-webindexer
+Disallow: /
+
 User-agent: *
 Allow: /$
 Disallow: /

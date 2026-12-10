@@ -33,7 +33,8 @@ range of sections is expanded to the sections that exist. ``scope_basis``:
   stated      the text names the reach, and every part of it resolved
   implied     no lead-in. A section headed "Definitions" is read as defining
               for its chapter; a definition inside any other section, for that
-              section
+              section. Three sections of chapter 1-01 define for the whole code
+              with no lead-in (`CODE_WIDE_SECTIONS`)
   unresolved  the text names a reach this module cannot place ("this Act",
               "this part", "this compact"); stored with no scope rows
 
@@ -148,6 +149,26 @@ _DEEMED = re.compile(
     re.I)
 _DEEM_REACH = re.compile(
     rf'\b(?:for (?:the )?purposes? of|as used in)\s+(?:[a-z ]{{0,40}}? under\s+)?((?:{_REACH})(?:(?:,? and |, | or )(?:{_REACH}))*)', re.I)
+
+# Sections that define a word for the whole code with no lead-in to say so:
+# "usual", "customary" (§ 1-01-32); "week", "month", "year" (§ 1-01-33);
+# "writing", "written" (§ 1-01-37). They are the Field Code's general
+# definitions, and N.D.C.C. § 1-02-02 has "any words explained in this code ...
+# understood as thus explained". JT 2026-12-05 (ruling 14): these three reach
+# the code. Nothing here is read off the text, so the list is closed; a fourth
+# section is a ruling, not an edit.
+CODE_WIDE_SECTIONS = frozenset({"1-01-32", "1-01-33", "1-01-37"})
+
+# § 1-01-33 is running prose: a later sentence opens a definition of its own
+# (`... a calendar month. The word "year" means twelve consecutive months.`),
+# and a second term shares the first one's verb (`The word "week" means seven
+# consecutive days and the word "month" a calendar month.`). Read this way in
+# the code-wide sections only. Tried on every prose definitions section
+# (2026-12-06) it found 21 more definitions in the current Code, about half
+# with the reach swallowed into the term (`"Safe distance" as used in this
+# section means`); that is a pass of its own.
+_SENTENCE_HEAD = re.compile(rf'(?<=[.;])\s+(?=(?:The (?:terms?|words?|phrases?) )?[{_Q}])')
+_ELIDED = re.compile(rf'\band the (?:terms?|words?|phrases?) {_TERM}\s+(?!(?:{_VERB})\b)(?=\w)', re.I)
 
 
 def references(text: str) -> list[dict]:
@@ -327,7 +348,10 @@ def extract(section: str, heading: str | None, text: str,
         if raw is None:
             basis = "implied"
             parts = section.split("-")
-            scopes = [("chapter", "-".join(parts[:-1]))] if is_def_section else [("section", section)]
+            if section in CODE_WIDE_SECTIONS:
+                scopes = [("code", "")]
+            else:
+                scopes = [("chapter", "-".join(parts[:-1]))] if is_def_section else [("section", section)]
         else:
             scopes, ok = resolve_scope(raw, section, scope_pin, known_sections, own_code)
             basis = "stated" if ok else "unresolved"
@@ -378,15 +402,20 @@ def extract(section: str, heading: str | None, text: str,
             if own[0] and t.rstrip().endswith(":"):
                 stated[pin] = (*own, pin)
 
-    # a definitions section with no numbered items: one definition to a paragraph
+    # a definitions section with no numbered items: one definition to a
+    # paragraph; in the code-wide sections, to a sentence
     if not subsections and (is_def_section or lead_reach[0]):
+        by_sentence = section in CODE_WIDE_SECTIONS
         for para in text.split("\n"):
-            m = _HEAD.match(para)
-            if m and (m.group("verb") or "").lower() not in ("is", "are", ""):
-                own = _COND_REACH.fullmatch((m.group("cond") or "").strip())
-                raw = own.group(1) if own else lead_reach[0]
-                for term in _terms(m.group(1), m.group(2), m.group(4)):
-                    add(term, "", m.group("verb"), "list", raw, lead_reach[1], para, "")
+            for sent in (_SENTENCE_HEAD.split(para) if by_sentence else [para]):
+                m = _HEAD.match(sent)
+                if m and (m.group("verb") or "").lower() not in ("is", "are", ""):
+                    own = _COND_REACH.fullmatch((m.group("cond") or "").strip())
+                    raw = own.group(1) if own else lead_reach[0]
+                    for term in _terms(m.group(1), m.group(2), m.group(4)):
+                        add(term, "", m.group("verb"), "list", raw, lead_reach[1], para, "")
+                    for m2 in (_ELIDED.finditer(sent, m.end()) if by_sentence else ()):   # a term sharing the verb
+                        add(" ".join(m2.group(1).split()), "", m.group("verb"), "list", raw, lead_reach[1], para, "")
 
     # inline: a reach, then a quoted term and a verb, in running text
     units = [("", lead)] + [(pin, t) for pin, _d, _l, t in subsections]

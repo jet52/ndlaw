@@ -113,7 +113,7 @@ def create_jeac_schema(conn: sqlite3.Connection) -> None:
             jeac_cite TEXT NOT NULL,        -- canonical display cite
             cite_key TEXT NOT NULL,         -- normalized key (four-digit year: "1990-1")
             year INTEGER,                   -- opinion year (from the number)
-            date_issued TEXT,               -- ISO date parsed from the opinion text, or NULL
+            date_issued TEXT,               -- ISO issuance date, or NULL: no opinion states its own date (2026-12-05); see ingest_jeac._parse_date
             digest TEXT,                    -- the committee page's question summary(ies)
             status TEXT NOT NULL DEFAULT 'active',  -- 'active' | 'withdrawn' | 'superseded'
                                             -- (page carries a compare-with-current-Code NOTE;

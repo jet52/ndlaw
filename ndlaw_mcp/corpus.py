@@ -941,6 +941,96 @@ def recital_of(row) -> dict | None:
     return {"act": m.group(1).strip(), "unverified": "unverified-recital" in (_row_get(row, "loader_flags") or "")}
 
 
+# ---------------------------------------------------------------------------
+# The capture gap: a date asked that precedes the earliest captured version
+# ---------------------------------------------------------------------------
+# An N.D.A.C. section prints its own chronology at its foot:
+#   History: Effective December 1, 1996; amended effective May 1, 2004; April 1, 2024.
+# The note runs to the General Authority / Law Implemented notes, a blank line,
+# or the end of the text. A few print the date without its space ("May 1,1990").
+_HISTORY_NOTE = re.compile(
+    r"^[ \t]*History[ \t]*:[ \t]*(.*?)"
+    r"(?=\n[ \t]*\n|^[ \t]*(?:General Authority|Law Implemented)[ \t]*:|\Z)",
+    re.S | re.M)
+_LONG_MONTHS = ("january", "february", "march", "april", "may", "june", "july",
+                "august", "september", "october", "november", "december")
+_LONG_DATE = re.compile(r"\b(" + "|".join(_LONG_MONTHS) + r")\s+(\d{1,2}),\s*(\d{4})\b", re.I)
+
+
+def history_note_dates(text: str | None) -> tuple[list[str], bool]:
+    """The dates an N.D.A.C. section's own ``History:`` note names.
+
+    Returns ``(dates, opens_effective)``: the dates as sorted, distinct ISO
+    strings, and whether the note opens ``Effective <date>`` (its first date is
+    then the section's first effective date; a note opening ``Amended
+    effective`` does not say when the section began). ``([], False)`` when the
+    text has no note or the note names no date. The LAST note in the text is
+    read, the one at the section's foot.
+    """
+    notes = list(_HISTORY_NOTE.finditer(text or ""))
+    if not notes:
+        return [], False
+    note = " ".join(notes[-1].group(1).split())
+    dates = set()
+    for m in _LONG_DATE.finditer(note):
+        mon, day, year = _LONG_MONTHS.index(m.group(1).lower()) + 1, int(m.group(2)), int(m.group(3))
+        try:
+            dates.add(date(year, mon, day).isoformat())
+        except ValueError:
+            continue
+    return sorted(dates), bool(re.match(r"effective\b", note, re.I)) and bool(dates)
+
+
+def capture_gap_warning(corpus_kind: str, as_of_date: str, effective_start: str | None,
+                        text: str | None = None) -> str:
+    """The warning ``lookup_authority`` sends when the date asked precedes the earliest
+    captured version and that version is served in its place.
+
+    For N.D.A.C. the section's own history note decides what can be said
+    (corpus-issue report 66698577c528, 2026-12-03: § 43-02-03-16.3 asked as of
+    2024-01-15, served the 2025 text, the note naming an April 1, 2024 amendment):
+
+    - the note opens ``Effective <date>`` and that date is after the date asked:
+      the section was not yet in force;
+    - the note names a change after the date asked: the text served is NOT the
+      text then in force, and the warning names the dates;
+    - every date the note names is on or before the date asked: the text served
+      was in force then, if the note is complete.
+
+    Any other corpus, or an N.D.A.C. section with no dated note, gets the general
+    warning.
+    """
+    head = f"No captured text is dated on or before {as_of_date}. "
+    dates, opens_effective = history_note_dates(text) if corpus_kind == "admin" else ([], False)
+    if dates:
+        later = [d for d in dates if d > as_of_date]
+        if opens_effective and dates[0] > as_of_date:
+            return (head + f"This is the EARLIEST captured version (dated {effective_start}), and it is "
+                    f"NOT the text in force on {as_of_date}: the section's own history note gives its "
+                    f"first effective date as {dates[0]}, so the section was not yet in force on "
+                    f"{as_of_date}.")
+        if later:
+            n = "a change" if len(later) == 1 else f"{len(later)} changes"
+            return (head + f"This is the EARLIEST captured version (dated {effective_start}), and it is "
+                    f"NOT the text in force on {as_of_date}: the section's own history note lists "
+                    f"{n} after that date, effective {', '.join(later)}. The corpus holds no earlier "
+                    f"version of this section; for the text in force on {as_of_date}, consult the "
+                    f"Legislative Council's Administrative Code supplements. get_authority_history "
+                    f"lists what the corpus records.")
+        return (head + f"This is the EARLIEST captured version (dated {effective_start}). The section's "
+                f"own history note lists its last change as effective {dates[-1]}, on or before "
+                f"{as_of_date}, so this is the text that was in force on {as_of_date} if that note is "
+                f"complete. The corpus holds no earlier version to confirm it.")
+    where = ("in the Legislative Council's Administrative Code supplements" if corpus_kind == "admin"
+             else "in the session laws")
+    return (head + f"This is the EARLIEST captured version (effective {effective_start}), not "
+            f"necessarily the text in force on {as_of_date}: the corpus holds no earlier version of "
+            f"this provision. Many provisions go unamended for years, but before relying on this "
+            f"text as the law on {as_of_date}, confirm the provision's revision history between "
+            f"{as_of_date} and {effective_start} (e.g., {where}). get_authority_history lists what "
+            f"the corpus records, which may not include every amendment.")
+
+
 def version_date_warning(row) -> str | None:
     """The reader warning for a version's dating (Stage 2 rulings 2, 17; D2–D4),
     composed from ``date_basis`` / ``loader_flags``; None when the row carries
@@ -985,6 +1075,22 @@ def version_date_warning(row) -> str | None:
         return (f"The act's date governs ({start}); the compiled code printed this section only in "
                 f"captures made after that date, a stale posting of text in force earlier, which is "
                 f"not served. No earlier capture holds the text.")
+    # the compiled code's note and the act disagree about when this text took effect; the act
+    # governs (rulings of 2026-11-25, § 50-06-43.1, and 2026-12-06, § 11-28.3-09: the reader who
+    # may rely on the date is told). Both versions at the seam say so.
+    m = re.search(r"posted-note-vs-act:(\d{4}-\d{2}-\d{2})", flags)
+    if m:
+        return (f"SOURCES DISAGREE on this version's start. It is dated {start} by the act"
+                f"{' (' + auth + ')' if auth else ''}; the compiled code printed this text under a note "
+                f"dating it from {m.group(1)}. The act's date is served. If the period between "
+                f"{m.group(1)} and {start} matters, read the act's effective-date section.")
+    m = re.search(r"posted-note-vs-act-next:(\d{4}-\d{2}-\d{2})", flags)
+    if m:
+        end = _row_get(row, "effective_end")
+        return (f"SOURCES DISAGREE on when this version ended. It is served until "
+                f"{end or 'the next version begins'}, the date the amending act gives; the compiled code's "
+                f"note dated the next version from {m.group(1)}. If the period after {m.group(1)} "
+                f"matters, read the amending act's effective-date section.")
     if basis == "reviser-estimated":
         return (f"The effective date of this version is ESTIMATED. Its text cannot be "
                 f"traced to legislation: the last legislation-supported text differs from "

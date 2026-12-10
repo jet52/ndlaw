@@ -8,6 +8,155 @@ repository is the serve-only runtime and its deployment/auto-update tooling.
 Per-release database corrections are summarized in the corresponding GitHub
 Release notes. This repository does not carry the development-correction history.
 
+## v4.4.0 — 2026-12-10
+
+**Opinions through 2026 ND 227.** The eight opinions filed December 10, 2026
+(2026 ND 220–227) are added. With the three summary opinions and the *Hagman*
+record described below, the corpus holds 20,173 opinions (20,161 in v4.3.0),
+with 127,821 citation links between them.
+
+**A plainer warning when an Administrative Code section is asked for as of a
+date the databases do not reach.** The earliest N.D.A.C. text held is the code
+as of July 1, 2025. For an earlier date `lookup_authority` still returns that
+text, but its warning now reads the section's own history note. If the note
+shows an amendment after the date asked, the warning says the text is not the
+text then in force and names the amendment dates; if the note shows the section
+did not yet exist, it says so; if the note shows no later change, it says the
+text was in force then if the note is complete.
+
+**Two case names corrected:** *Pratt v. Heartview Foundation*, 512 N.W.2d 675
+(N.D. 1994), had been listed as "PARTT", and *Krump-Wootton v. Krump*, 2019 ND
+275, as "Krump-Wooton". Both were reported through `report_corpus_issue`.
+
+**Earlier versions of 2,348 Century Code sections, taken from the acts that
+amended them.** When the Legislative Assembly amends a section, the session law
+reprints the whole section, striking the old words and underscoring the new.
+The struck-and-kept text is the section as it stood before the act. For 2,348
+sections amended between 1997 and 2003 (2,413 versions) that is now served as
+the version in force before the act, where no compiled copy of the code survives. Each such
+version carries a warning, on its page and in `lookup_authority` and
+`get_authority_history`, that names the act it was read from and says the text
+is a recital, not a compiled version. 1,861 of them have no second witness and
+the warning says so; `check_draft` will not count a quotation as verified
+against one of those. Where a version's window opens at 1997-01-01, that date
+is a floor, not an effective date: the text was in force no later than the act.
+
+**Four full-page exhibits restored to three older opinions.** The electronic
+text of *O'Connell v. Hjelle*, 143 N.W.2d 251 (N.D. 1966), *Tavis v. Higgins*,
+157 N.W.2d 718 (N.D. 1968), and *Huus v. Ringo*, 76 N.D. 763, 39 N.W.2d 505
+(1949), had dropped the maps and the floor plan the court reproduced. They are
+taken from scans of the bound volumes and served by `get_opinion_figures` and
+`get_opinion_figure_image`, which now accept any citation of the opinion.
+
+**Three summary opinions added.** *Steffes v. Potter*, 392 N.W.2d 88 (N.D.
+1986) (No. 11048), *State v. Larson*, 422 N.W.2d 98 (N.D. 1988) (No. 870332),
+and *Larson v. Larson*, 461 N.W.2d 116 (N.D. Ct. App. 1990), each share a
+reporter page with other summary dispositions and had been held back because
+another case of the same name sits nearby.
+
+**One opinion that had been merged into another has its own record.** *Hagman
+v. Cass County Drain Com'rs*, 11 N.D. 520, 92 N.W. 1133 (1902), shares its page
+with *Anderson v. Cass County Drain Com'rs* and had been filed under it.
+
+**N.D.C.C. § 57-02-08 between 2017 and 2022 follows each act's own
+effective-date section.** The farm-residence amendments of 2019 and 2021 each
+applied "for taxable years beginning after December 31" of a later year than
+the date the Legislative Council's list gives the bill. The section's versions
+now turn on January 1, 2020 and January 1, 2022. The 2017 amendment (S.L. 2017,
+ch. 171, effective April 18, 2017) has its own version; it had been served
+only from September 20, 2019, in one text with the 2019 amendment printed
+after it.
+
+**Three more property-tax sections turn on the first day of the taxable year
+their acts name.** N.D.C.C. §§ 57-02-27 and 57-02-27.1 (S.L. 2025, ch. 555)
+now change on January 1, 2026 instead of July 1, 2025, and § 57-02-08.9
+(S.L. 2023, ch. 527) begins January 1, 2024 instead of July 1, 2023. Each
+act's effective-date section defers the amending section to "taxable years
+beginning after December 31" of the year before.
+
+**N.D.C.C. § 11-28.3-09 follows the act where the compiled code's note
+disagrees with it, and says so.** S.L. 2023, ch. 114, § 13 makes the
+amendment to this section "effective for taxable years beginning after
+December 31, 2024." The compiled code printed the amended text under a note
+reading "after December 31, 2023." The amended text is now served from
+January 1, 2025, and the text as amended by S.L. 2023, ch. 115 from July 1,
+2023 until then. Both versions carry a warning that begins "SOURCES DISAGREE,"
+names both dates, and points to the act's effective-date section. The same
+warning now appears on § 50-06-43.1, where a code note and S.L. 2021, ch. 352
+differ by a year.
+
+**"Year," "month," "week," "writing," "written," "usual" and "customary" are
+served as code-wide definitions.** N.D.C.C. §§ 1-01-32, 1-01-33 and 1-01-37
+define these words with no "as used in this code" lead-in; N.D.C.C. § 1-02-02
+applies them throughout. `lookup_authority` now lists them among the
+definitions governing any section that uses the word.
+
+**Missing spaces beside italic words restored in 890 opinions.** In 522
+opinions from 1890 to 1922 (nearly all 1892 to 1901) and 368 from 1983 to 2017,
+the text ran an italic word into the word after it: `Greeno`*v.* for *Greeno* v.,
+or *In Interest of T.M.,*`512 N.W.2d 441` with no space before the volume
+number. 14,500 spaces are back, each one where another source for the same
+opinion prints it. About 750 places that no second source settles are listed
+for a later read and left as they were.
+
+**Italic abbreviations keep their period in italics, and alteration brackets
+are roman.** The stored text had both `*Id*.` and `*Id.*`. As the Bluebook sets
+it, the period now belongs to the italicized abbreviation: *Id.*, *See, e.g.*,
+*Cf.*, *i.e.*, *et al.*, *et seq.* A square bracket marking an alteration is set
+roman, and the words inside keep their own typeface: [*State v.*] *McNair*.
+18,518 edits in 3,788 opinions, among them 132 signals stored split (`See`
+closed after the comma) and 49 *Id.* citations whose italics ran past the end
+of the paragraph, each set as the Court's archived page underlines it. Three
+citations the misplaced marks had hidden are now read: 522 N.W.2d 439 in 1997
+ND 38, 557 F.2d 883 in 1998 ND 71, and 550 N.W.2d 411 in 1999 ND 224. New
+opinions are stored the same way.
+
+**Fifteen dispositions corrected.** Seven 1997 per curiam opinions affirmed
+under N.D.R.App.P. 35.1 had been listed as reversals: 1997 ND 12, 13, 27, 53,
+106 and 136 now read "Affirmed," and 1997 ND 42 "Affirmed and remanded." 2001
+ND 172 now reads "Affirmed" and 2011 ND 198 "Affirmed and remanded." The
+interim and final opinions on one appeal had their dispositions crossed: 2024
+ND 70 now reads "Remanded; jurisdiction retained" and 2024 ND 132 "Affirmed";
+2021 ND 163 now reads "Affirmed." Two cut-off values are whole: 2020 ND 168
+("Reversed and administrative law judge's decision reinstated") and 2026 ND
+193. *Anderson v. Foss*, 2024 ND 154, now reads "Affirmed in part, reversed in
+part, and remanded with instructions."
+
+**Ten N.W. parallel citations added.** 2020 ND 95 (942 N.W.2d 463) and 2025 ND
+138 (24 N.W.3d 358), both reported through `report_corpus_issue`, and the
+N.W.3d citations of 2025 ND 185, 227 and 235 and 2026 ND 70, 80, 148, 157 and
+159, each taken from a later opinion that cites it. In 96 opinions from 2005 to
+2009, 2018 and 2019, the neutral citation, not the N.W.2d citation, is now the
+primary one.
+
+**Opinion text.** Section headings that had run into the paragraph above are
+on their own lines in 78 opinions; 40 of them, in nine opinions, had been lost
+entirely because the slip prints them as images, and are restored from the
+page. Block quotes that a reporter page number had cut in two are whole again
+in 76 opinions. Words broken across a line in slips from 2019 on are joined, or
+left hyphenated, by the opinion's own and the corpus's usage (83 opinions). In
+558 opinions from 1965 to 1996, the line naming a surrogate judge or a justice
+who did not participate is in the Court's archived form (606 lines). Case names
+in eight scanned 2024 slips are italic as a whole (61 places). In 2022 ND 214
+and 236, the N.W.2d parallel that West adds to every neutral citation is
+removed where the slip cites the case short (11 places). Characters that an
+earlier text-recognition pass had dropped or misread (quotation marks inside
+quotations, ¶ and § symbols, stray list markers) are corrected from the slip
+images in 46 opinions.
+
+**Two Judicial Ethics Advisory Committee opinions no longer show an issuance
+date.** JEAC Op. 2012-2 and 2019-3 had been listed as issued on dates taken
+from inside their text: the effective date of the amended Code of Judicial
+Conduct, and the date of a New York opinion cited in the analysis. Neither
+opinion states its own date.
+
+**The Century Code is current to the Legislative Council's December 9
+export.** In N.D.C.C. §§ 26.1-21-01 and 26.1-22-01, the definition of "state
+agency" now ends "the International Peace Garden," capitalized as the export
+now prints it. The session laws that last amended both sections (S.L. 2025,
+chs. 274 and 275) print it in lower case, so the change is the compiler's, not
+an act's; the sections' effective dates are unchanged.
+
 ## v4.3.0 — 2026-12-04
 
 **Statute pages list the regulations that implement them.** Each section of the

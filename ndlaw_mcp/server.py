@@ -3420,19 +3420,11 @@ def lookup_authority(citation: str, as_of_date: str | None = None,
                         (prov["id"],),
                     ).fetchone()
                     if row:
-                        warning = (
-                            f"No captured text is dated on or before {as_of_date}. "
-                            f"This is the EARLIEST captured version (effective "
-                            f"{row['effective_start']}), not necessarily the text "
-                            f"in force on {as_of_date}: the corpus holds no earlier "
-                            f"version of this provision. Many provisions go "
-                            f"unamended for years, but before relying on this text "
-                            f"as the law on {as_of_date}, confirm the provision's "
-                            f"revision history between {as_of_date} and "
-                            f"{row['effective_start']} (e.g., in the session laws). "
-                            f"get_authority_history lists what the corpus records, "
-                            f"which may not include every amendment."
-                        )
+                        # N.D.A.C.: the section's own History note says
+                        # whether it changed after the date asked.
+                        warning = corpus.capture_gap_warning(
+                            ckind, as_of_date, row["effective_start"],
+                            row["text_content"])
                 if cw_note:
                     warning = (warning + " " if warning else "") + cw_note
         if not row:
@@ -5241,13 +5233,27 @@ def get_court_opinions_citing_jeac(opinion_number: str | None = None, limit: int
         conn.close()
 
 
+def _figure_cites(conn, citation: str) -> list[str]:
+    """The cites to match in ``fig.opinion_figures`` for ``citation``.
+
+    A figure row is keyed by one cite of its opinion. An opinion before 1997
+    is cited by either reporter (`76 N.D. 763` or `39 N.W.2d 505`), so the
+    string given is widened to every citation of the opinion it resolves to.
+    A string that resolves to no single opinion is matched as given."""
+    cite = citation.strip()
+    row, _err = _opinion_for_citation(conn, cite)
+    if row is None:
+        return [cite]
+    return list(dict.fromkeys([cite] + [r["citation"] for r in _citation_rows(conn, row["id"])]))
+
+
 @mcp.tool()
 def get_opinion_figures(citation: str) -> dict:
     """List the figures reproduced in an opinion (plat maps, survey drawings, photos,
     diagrams, tables-as-image).
 
     Returns lightweight metadata for each figure — its index, kind, a descriptive
-    caption, the PDF page, and dimensions. Fetch the actual image bytes for one figure
+    caption, the page (a slip-PDF page from 1997 on, the reporter page before), and dimensions. Fetch the actual image bytes for one figure
     with get_opinion_figure_image(citation, fig_index). The captions are our editorial
     descriptions (what the figure is), not the court's own text. Returns an empty list
     if the opinion has no figures (or if figures.db is not installed).
@@ -5259,10 +5265,12 @@ def get_opinion_figures(citation: str) -> dict:
     try:
         if not figures_corpus.attach_figures(conn, read_only=True):
             return {"citation": citation, "figures": [], "note": "figures.db not installed"}
+        cites = _figure_cites(conn, citation)
         rows = conn.execute(
             "SELECT fig_index, kind, caption, page, width, height, ext, source "
-            "FROM fig.opinion_figures WHERE cite = ? ORDER BY fig_index",
-            (citation.strip(),),
+            f"FROM fig.opinion_figures WHERE cite IN ({','.join('?' * len(cites))}) "
+            "ORDER BY fig_index",
+            cites,
         ).fetchall()
         return {
             "citation": citation,
@@ -5301,10 +5309,11 @@ def get_opinion_figure_image(citation: str, fig_index: int = 1):
     try:
         if not figures_corpus.attach_figures(conn, read_only=True):
             return {"error": "figures.db not installed"}
+        cites = _figure_cites(conn, citation)
         row = conn.execute(
             "SELECT caption, ext, image FROM fig.opinion_figures "
-            "WHERE cite = ? AND fig_index = ?",
-            (citation.strip(), fig_index),
+            f"WHERE cite IN ({','.join('?' * len(cites))}) AND fig_index = ?",
+            (*cites, fig_index),
         ).fetchone()
         if not row:
             return {"error": f"No figure {fig_index} for {citation}"}
