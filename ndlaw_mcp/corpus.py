@@ -526,9 +526,21 @@ RULE_SET_DIRS: dict[str, str] = {
 }
 
 
+# The eight judicial districts whose local rules the court publishes at
+# /legal-resources/rules/local/<district>/<n>, longest name first. "Local
+# Rule 1" exists in seven of them, so the district is part of the citation:
+# 'N.D. Local Ct. R. East Central 1'. The court has no form of its own (18
+# opinions since 1985 say "Local Rule 3" or name the district in words).
+LOCAL_RULE_DISTRICTS: tuple[str, ...] = (
+    "northeast-central", "east-central", "north-central", "south-central",
+    "northeast", "northwest", "southeast", "southwest",
+)
+
+
 def rule_number_from_filename(filename: str) -> str:
     """'rule-56.md' -> '56', 'rule-1.0.md' -> '1.0', 'rule-Table-B.md' -> 'Table B',
-    'rule-1-0.md' -> '1.0'.
+    'rule-1-0.md' -> '1.0', 'rule-east-central-1.md' -> 'East Central 1',
+    'rule-9-jury-selection-plan.md' -> '9 Jury Selection Plan'.
 
     The last form is the Standards for Imposing Lawyer Sanctions, whose mirror
     files spell the decimal point as a hyphen ('rule-1-0.md' for standard 1.0).
@@ -541,6 +553,15 @@ def rule_number_from_filename(filename: str) -> str:
     stem = filename[len("rule-"):-len(".md")]
     if re.fullmatch(r"[0-9.]+", stem):
         return stem
+    # District local rules (JT 2026-12-15): 'rule-east-central-1.md' ->
+    # 'East Central 1', 'rule-southeast-91-1.md' -> 'Southeast 91-1'. The
+    # district is spelled out and the number kept as the court writes it:
+    # two of them carry a hyphen (91-1, 1998-1) that the digit-hyphen-digit
+    # rule below would turn into a decimal point. Longest district first,
+    # so 'northeast-central' is not read as 'northeast' + 'central-1'.
+    for district in LOCAL_RULE_DISTRICTS:
+        if stem.startswith(district + "-"):
+            return f"{district.replace('-', ' ').title()} {stem[len(district) + 1:]}"
     if re.fullmatch(r"\d+-\d+", stem):
         return stem.replace("-", ".")
     # word-numbered instruments carry the designator cased ('Appendix A',
@@ -1031,7 +1052,58 @@ def capture_gap_warning(corpus_kind: str, as_of_date: str, effective_start: str 
             f"the corpus records, which may not include every amendment.")
 
 
+def inferred_floor_of(row) -> str | None:
+    """The ISO date of a version's first capture when the row opens at the 1997 floor by
+    inference (``loader_flags`` ``floor-1997:cap<YYYYMMDD>``, JT 2026-12-15): no indexed act
+    touched the section between 1997-01-01 and that capture, so the captured text is served
+    back to 1997-01-01. None for any other row. Before the returned date the text is inferred;
+    from it on, the row is the compiled Code as captured."""
+    m = re.search(r"floor-1997:cap(\d{4})(\d{2})(\d{2})", _row_get(row, "loader_flags") or "")
+    return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else None
+
+
+# An act held void in whole (JT 2026-12-15): tag -> (the act, the decision, its date, who
+# reenacted it, when). The loader's `void-act-*` flags carry the tag.
+_VOID_ACTS = {
+    "2023/47": ("S.L. 2023, ch. 47 (S.B. 2015)", "2023 ND 185", "September 28, 2023",
+                "the October 2023 special session (S.L. 2023 (sp.), chs. 636-649)", "October 25, 2023"),
+}
+
+
+def void_act_warning(row) -> str | None:
+    """What a reader must know where a void act's text touches a version."""
+    flags = _row_get(row, "loader_flags") or ""
+    m = re.search(r"void-act-(text-followed|text-dropped|reenacted|text):(\d{4}(?:ss)?/\d+)(?::cap(\d{8}))?(:differs)?", flags)
+    if not m or m.group(2) not in _VOID_ACTS:
+        return None
+    act, cite, held, by, when = _VOID_ACTS[m.group(2)]
+    kinds = set(re.findall(r"void-act-(text-followed|text-dropped|reenacted|text):", flags))
+    cap = m.group(3) and f"{m.group(3)[:4]}-{m.group(3)[4:6]}-{m.group(3)[6:]}"
+    if "text-followed" in kinds:
+        return (f"The compiled Code went on to print a different text for this section, written by {act} "
+                f"(first captured {cap}). The Court held that act VOID on {held} ({cite}), so this version is "
+                f"served as the law until {by} took effect on {when}. Some of the reenacting acts apply "
+                f"retroactively to July 1, 2023; see the next version.")
+    if "text" in kinds:
+        return (f"The compiled text of this version also carries a change made by {act}, which the Court held "
+                f"VOID on {held} ({cite}). That change was not law until {by} reenacted it, effective {when}; "
+                f"some of the reenacting acts apply retroactively to July 1, 2023. The text without the change "
+                f"is in no capture of the Code.")
+    w = (f"This text is dated from the act that reenacted it. {act} made the change first"
+         + (f", and the compiled Code printed it (first captured {cap}) before this act took effect" if cap else "")
+         + f", but the Court held that act VOID on {held} ({cite}).")
+    if "differs" in flags:
+        w += " The text the Code printed under the void act differed from this one."
+    return w
+
+
 def version_date_warning(row) -> str | None:
+    """The reader warning for a version: its dating, and a void act's text where one touches it."""
+    parts = [w for w in (void_act_warning(row), _date_warning(row)) if w]
+    return " ".join(parts) or None
+
+
+def _date_warning(row) -> str | None:
     """The reader warning for a version's dating (Stage 2 rulings 2, 17; D2–D4),
     composed from ``date_basis`` / ``loader_flags``; None when the row carries
     no basis or the date is act-traced with nothing to warn about."""
@@ -1056,6 +1128,29 @@ def version_date_warning(row) -> str | None:
         if c:
             w += f" The section's catchline was then: {c.group(1).strip()}"
         return w
+    # the 2012 referendum on S.L. 2011 (sp.), ch. 580 (JT 2026-12-15): rows entered by hand
+    if "referendum-suspended" in flags:
+        return ("This is a notation, not statutory text: the section was SUSPENDED for this period by a "
+                "referendum petition against the act that created it (N.D. Const. art. III, § 5; N.D. State "
+                "Bd. of Higher Educ. v. Jaeger, 2012 ND 64, ¶ 6). N.D.C.C. § 15-10-46 was in force meanwhile.")
+    if "referendum-revived" in flags:
+        return ("This text was in force for this period because the act that repealed it was SUSPENDED by a "
+                "referendum petition (N.D. Const. art. III, § 5; 2012 ND 64, ¶ 6). The text is S.L. 2011, "
+                "ch. 118, § 1, as the Court quotes it at ¶ 4; no capture of the compiled Code holds it.")
+    if "referendum-resumed" in flags:
+        return (f"{start} is thirty days after the election of June 12, 2012, at which the voters approved "
+                "S.L. 2011 (sp.), ch. 580 (N.D. Const. art. III, § 8; S.L. 2013, ch. 514). The act first took "
+                "effect December 1, 2011 and was suspended from February 7, 2012 by a referendum petition.")
+    # the 1997 floor (JT 2026-12-15, rulings 1 and 5): served back to 1997 on an inference
+    cap = inferred_floor_of(row)
+    if cap:
+        return (f"The start of this version is INFERRED, not recorded. The text was first captured in the "
+                f"compiled Code on {cap}. It is served for dates back to 1997-01-01 because the session-law "
+                f"index, which begins with the 1997 session, holds no act that amended, created or repealed "
+                f"the section before that capture. The index for 1997-2003 is read from the acts' text and can "
+                f"miss an act, and a code reviser's change would not appear in it. 1997-01-01 is where the "
+                f"index begins, not an effective date: the text may be older. For a date before {cap}, "
+                f"confirm against the session laws.")
     # closing rows of dead / repealed sections (hand read 2026-11-10; CORPUS-SCHEMA § loader_flags)
     m = re.search(r"posted-long-after-act:([^@|]+)@(\d{4}-\d{2}-\d{2})", flags)
     if m:
@@ -1315,6 +1410,41 @@ def lookup_subsection(
     )
     like = path.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "(%"
     return conn.execute(sql, (version["id"], path, like)).fetchall()
+
+
+def printed_pincite(
+    conn: sqlite3.Connection,
+    corpus_alias: str,
+    citation: str,
+    pincite: str,
+    as_of_date: str | None = None,
+) -> str:
+    """A pincite path in the provision's own printed case: '(b)(7)(a)' ->
+    '(b)(7)(A)' for N.D.R.App.P. 28.
+
+    `pincite` is stored and matched lowercase (`normalize_pincite`), which is
+    right for a key and wrong for a citation: 4,162 rule subdivisions print a
+    capital. Each level's `printed_label` is read from the index. Returns ''
+    when a level is not indexed or its label is not a bare parenthesized
+    token, so a caller never shows a path it had to guess at.
+    """
+    version = lookup_provision_version(conn, corpus_alias, citation, as_of_date)
+    tokens = re.findall(r"\([^)]*\)", normalize_pincite(pincite))
+    if version is None or not tokens:
+        return ""
+    paths = ["".join(tokens[:i]) for i in range(1, len(tokens) + 1)]
+    q = f"{corpus_alias}." if corpus_alias and corpus_alias != "main" else ""
+    got = dict(conn.execute(
+        f"SELECT pincite, printed_label FROM {q}provision_subsections "
+        f"WHERE version_id = ? AND pincite IN ({', '.join('?' * len(paths))})",
+        (version["id"], *paths)).fetchall())
+    out = []
+    for path, token in zip(paths, tokens):
+        label = (got.get(path) or "").strip()
+        if label.lower() != token:
+            return ""
+        out.append(label)
+    return "".join(out)
 
 
 def attach_corpora(conn: sqlite3.Connection, *, read_only: bool = False) -> list[str]:

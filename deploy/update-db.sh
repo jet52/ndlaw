@@ -105,6 +105,15 @@ else
   say "WARN: cannot resolve dest for tables DB — skipping"
 fi
 
+# Pattern jury instructions — the Commission's 2026 edition, shipped from v4.5.0; resolve via
+# ndji_corpus. Optional: a server whose code predates the release skips it.
+ndji_dest="$(as_run_user "$VENV/bin/python" -c "from ndlaw_mcp.ndji_corpus import resolve_ndji_db_path; print(resolve_ndji_db_path())" 2>/dev/null)" || ndji_dest=""
+if [ -n "$ndji_dest" ]; then
+  ROWS+=("ndji|ndji.db|SELECT COUNT(*) FROM ndji_instructions|700|0|$ndji_dest")
+else
+  say "WARN: cannot resolve dest for pattern jury instructions DB — skipping"
+fi
+
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/ndlaw-db.XXXXXX")"
 trap 'rm -rf "$STAGE"' EXIT
 cd "$STAGE"

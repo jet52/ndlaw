@@ -506,16 +506,50 @@ def _standalone_footnotes(text: str) -> dict:
             "call_at": call_at, "detached": False}
 
 
-def star_page_before(text: str, offset: int, series: int = 1) -> int | None:
+# How far past an opinion's first page one of its star pages may fall. The
+# longest opinion measured (2026-12-15, 87,357 markers) runs under 100 pages.
+STAR_BAND_REACH = 200
+
+
+def star_bands(cite_rows) -> list[tuple[int, int]]:
+    """Page bands ``[(lo, hi)]`` an opinion's star pages can fall in, one per
+    reporter cite it carries: its first page (less 2, for a marker West sets
+    just ahead of the caption) through ``STAR_BAND_REACH`` pages on."""
+    bands = []
+    for r in cite_rows or ():
+        m = _REPORTER_CITE.match(r["citation"] or "")
+        if m:
+            fp = int(m.group(3))
+            bands.append((fp - 2, fp + STAR_BAND_REACH))
+    return bands
+
+
+def in_star_band(n: int, bands) -> bool:
+    """Is ``[*n]`` a page marker of the opinion that owns ``bands``?
+
+    JT ruling 2026-12-15: a ``[*N]`` outside every cite band of its opinion is
+    not a marker. 2023 ND 23 quotes a finding with two account numbers the
+    court itself printed as ``[*9919]`` and ``[*7773]``; storage keeps the
+    court's text and every reader applies this test instead. With no bands
+    (no reporter cite on record) the test cannot be made and the marker
+    stands."""
+    return not bands or any(lo <= n <= hi for lo, hi in bands)
+
+
+def star_page_before(text: str, offset: int, series: int = 1,
+                     bands=None) -> int | None:
     """Reporter page for ``offset`` — the last star-page marker at or before it.
 
     ``series=1`` reads ``[*NNN]``, ``series=2`` the second series ``[**NNN]``
-    carried by dual-paginated West texts. ``None`` when that series is absent."""
+    carried by dual-paginated West texts. ``None`` when that series is absent.
+    With ``bands`` (``star_bands`` of the opinion's cites), a bracketed number
+    outside every band is passed over: it is the court's text, not a page."""
     page = None
     rx = _STAR_PAGE if series == 1 else _STAR_PAGE2
     for m in rx.finditer(text):
         if m.start() <= offset:
-            page = int(m.group(1))
+            if in_star_band(int(m.group(1)), bands):
+                page = int(m.group(1))
         else:
             break
     return page
@@ -544,8 +578,10 @@ def star_series_reporters(text: str, cite_rows: list[dict]) -> dict[int, tuple[s
     out: dict[int, tuple[str, str]] = {}
     taken: set[int] = set()
     mins = {}
+    bands = star_bands(cite_rows)
     for s, rx in ((1, _STAR_PAGE), (2, _STAR_PAGE2)):
-        vals = [int(m.group(1)) for m in rx.finditer(text)]
+        vals = [int(m.group(1)) for m in rx.finditer(text)
+                if in_star_band(int(m.group(1)), bands)]
         if vals:
             mins[s] = min(vals)
     if len(cites) == 1:
@@ -588,6 +624,7 @@ def locate_structure(text: str, offset: int, struct: dict | None = None) -> dict
     all and the page is ``None`` — better than a page known to be wrong. An
     inline body still sits where it was printed, so it keeps the scan."""
     struct = struct if struct is not None else footnote_structure(text)
+    bands = struct.get("bands")
     for num, start, end in struct["bodies"]:
         if start <= offset < end:
             # start-keyed first (per-writing sections repeat numbers), num
@@ -595,21 +632,21 @@ def locate_structure(text: str, offset: int, struct: dict | None = None) -> dict
             cm = struct.get("call_at", {})
             call_at = cm.get(start, cm.get(num))
             if call_at is not None:
-                page = star_page_before(text, call_at)
-                page2 = star_page_before(text, call_at, series=2)
+                page = star_page_before(text, call_at, bands=bands)
+                page2 = star_page_before(text, call_at, series=2, bands=bands)
             elif struct.get("detached"):
                 page = page2 = None
             else:
-                page = star_page_before(text, offset)
-                page2 = star_page_before(text, offset, series=2)
+                page = star_page_before(text, offset, bands=bands)
+                page2 = star_page_before(text, offset, series=2, bands=bands)
             pm = struct.get("call_para", {})
             return {"paragraph": pm.get(start, pm.get(num)), "footnote": num,
                     "in_footnote": True, "reporter_page": page,
                     "reporter_page_2": page2}
     return {"paragraph": find_paragraph(text, offset), "footnote": None,
             "in_footnote": False,
-            "reporter_page": star_page_before(text, offset),
-            "reporter_page_2": star_page_before(text, offset, series=2)}
+            "reporter_page": star_page_before(text, offset, bands=bands),
+            "reporter_page_2": star_page_before(text, offset, series=2, bands=bands)}
 
 
 def pinpoint_suffix(located: dict) -> str | None:
@@ -828,7 +865,7 @@ def _tolerant_match(text: str, quote: str, struct: dict) -> dict | None:
     return None
 
 
-def locate_quote(text: str, quote: str) -> dict:
+def locate_quote(text: str, quote: str, cite_rows=None) -> dict:
     """Locate ``quote`` within ``text``.
 
     Returns a dict with at least ``found`` and ``verbatim``. When matched
@@ -848,12 +885,17 @@ def locate_quote(text: str, quote: str) -> dict:
     footnote call, paragraph marker, italic run or redline sigil still
     matches verbatim (``spans_notation`` is set and ``matched_text`` is the
     stored slice, notation included). Offsets are always in ``text``'s own
-    coordinates."""
+    coordinates.
+
+    ``cite_rows`` (the opinion's ``citations`` rows) lets the reporter page
+    pass over a bracketed number that is no page of this opinion
+    (``in_star_band``); without them every ``[*N]`` reads as a page."""
     quote = quote.strip()
     if not quote:
         return {"found": False, "verbatim": False, "error": "empty quote"}
 
     struct = footnote_structure(text)
+    struct["bands"] = star_bands(cite_rows)
     # the quote itself may carry italics asterisks copied from a rendering
     pattern = _build_quote_regex(_NOTATION.sub("", quote) or quote)
 

@@ -4,13 +4,17 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ndlaw-mcp"
-version = "4.4.0"
+version = "4.5.0"
 description = "MCP server for North Dakota Supreme Court opinions (1889–present)"
 requires-python = ">=3.12"
 # Serve-only runtime. The prebuilt databases arrive as release assets; nothing
 # here builds or validates the corpus (that happens in the private dev repo).
 dependencies = [
-    "fastmcp>=2.0",
+    # Floors are security fixes (mcp 1.30.0: GHSA-84m7-p3x7-pcfv, Streamable
+    # HTTP sessions never reclaimed; GHSA-fmmv-w9g8-j3gc, unbounded request
+    # bodies); caps keep out fastmcp 4 and mcp 2, new majors not yet run here.
+    "fastmcp>=3.4.16,<4",
+    "mcp>=1.30.0,<2",
     "platformdirs>=4.0",
 ]
 

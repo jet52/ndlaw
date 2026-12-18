@@ -41,7 +41,7 @@
 <p>This endpoint gives AI assistants (Claude, ChatGPT, Gemini, Grok, and other MCP-capable tools)
 citation-verified access to North Dakota primary legal authority:</p>
 <ul>
-  <li><strong>Supreme Court &amp; Court of Appeals opinions</strong>, 1889–present (<!-- COUNT:opinions -->20,173<!-- /COUNT --> opinions, full text, citation graph)</li>
+  <li><strong>Supreme Court &amp; Court of Appeals opinions</strong>, 1889–present (<!-- COUNT:opinions -->20,177<!-- /COUNT --> opinions, full text, citation graph)</li>
   <li><strong><a href="/const">Constitution of North Dakota</a></strong> — point-in-time versions, amendment history, 1889-numbering crosswalk</li>
   <li><strong><a href="/ndcc">N.D. Century Code</a></strong>, <strong><a href="/rules">court rules</a></strong>, and <strong><a href="/ndac">administrative code</a></strong> — versioned provisions</li>
   <li><strong><a href="/ag">Attorney General opinions</a></strong> (1942–present) and <strong><a href="/jeac">Judicial Ethics Advisory Committee opinions</a></strong></li>
@@ -213,9 +213,12 @@ Judicial ethics opinions: <a href="/cite?q=JEAC+2019-3">JEAC 2019-3</a></p>
 
 <div class="note">
 <strong>Fair use.</strong> This is a shared public server on modest hardware.
-Per-IP limits apply (roughly one request per second sustained); heavier
-traffic is temporarily banned, not queued. If you need bulk data, don't
-scrape the API — download the whole database below.
+Per-address limits apply: about 40 pages or 60 tool calls a minute. Past
+that the server answers <code>429 Too Many Requests</code> with a
+<code>Retry-After</code> header (a tool call gets a "wait N seconds" error);
+an address that keeps going after that is temporarily blocked at the
+firewall. If you need bulk data, don't scrape the API — download the whole
+database below.
 </div>
 
 <h2>Bulk data</h2>
@@ -249,7 +252,7 @@ the session laws, not as a finding.
 <footer>
   Related: <a href="https://ndconst.org">ndconst.org</a> — the Constitution of
   North Dakota as an annotated wiki, built from the same corpus.
-  <br>Data last refreshed <!-- COUNT:refreshed -->December 10, 2026<!-- /COUNT -->
+  <br>Data last refreshed <!-- COUNT:refreshed -->December 18, 2026<!-- /COUNT -->
   &middot; opinions current through <!-- COUNT:current_through -->December 10, 2026<!-- /COUNT -->.
 </footer>
 </body>

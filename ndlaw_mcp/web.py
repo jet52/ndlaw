@@ -48,6 +48,9 @@ from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 from . import corpus, current_since, posted_text, proofread, rule_notes, tables_corpus, web_templates
+from . import defined_terms as defterms
+from . import provision_crosswalk as xwalk
+from . import cite_alias
 from .db import DEFAULT_DB_PATH, get_connection
 
 PAGE_SIZE = 50
@@ -168,9 +171,18 @@ def canonical_path(conn, opinion_id: int) -> str:
 
 
 def _rows_for_cite(conn, cite: str) -> list[sqlite3.Row]:
-    return conn.execute(
+    rows = conn.execute(
         """SELECT o.* FROM opinions o JOIN citations c ON c.opinion_id = o.id
            WHERE c.citation = ? ORDER BY o.id""", (cite,)).fetchall()
+    if rows:
+        return rows
+    # a citation alias (cite_alias) finds its opinion; _serve_cite then
+    # redirects to the canonical URL, so the alias never titles a page
+    ids = [a["opinion_id"] for a in cite_alias.aliases(conn, cite)]
+    if not ids:
+        return rows
+    return conn.execute(
+        f"SELECT * FROM opinions WHERE id IN ({','.join('?' * len(ids))}) ORDER BY id", ids).fetchall()
 
 
 # ---------------------------------------------------------------------------
@@ -1179,7 +1191,7 @@ def _ndji_par(par: str) -> str:
 
 
 def _ndji_page(request: Request, number: str) -> Response:
-    """A pattern jury instruction (LOCAL ONLY corpus; a server without ndji.db answers 404):
+    """A pattern jury instruction (a server without ndji.db answers 404):
     text, notes, the authorities it cites, related instructions, and the opinions citing it."""
     from . import ndji_corpus
     token = f"ndji/{number}"
@@ -1196,8 +1208,7 @@ def _ndji_page(request: Request, number: str) -> Response:
         if not r.get("found"):
             return _not_found(request, token)
         e = html.escape
-        meta = [f"<b>{e(r['edition'])}</b>", f"revised {r['revision_year']}" if r["revision_year"] else "",
-                e(r["section"] or "")]
+        meta = [f"<b>{e(r['edition'])}</b>", f"revised {r['revision_year']}" if r["revision_year"] else ""]
         if r["status"] != "current":
             meta.append(f"<b>{e(r['status'].upper())}</b>"
                         + (f" — see <a href=\"/ndji/{e(r['successor'].split()[-1])}\">{e(r['successor'])}</a>"
@@ -1347,6 +1358,264 @@ def _ndcc_current_window(ver, stamp: dict | None, today: date | None = None) -> 
     return f"Code as compiled {current_since.fmt_date(compiled)}"
 
 
+_RELATION_WORDS = {"relocated-verbatim": "carried word for word", "relocated-reworded": "carried, reworded,",
+                   "consolidated": "consolidated", "split": "carried in part"}
+
+
+def _word_diff_html(old: str, new: str) -> str:
+    """`old` rewritten into `new`, word by word: struck words in <del>, added
+    words in <ins> (the redline classes: a line through and an underline, so
+    the two are told apart without color)."""
+    import difflib
+    a, b = xwalk.tokens(old), xwalk.tokens(new)
+    ka = [t.lower() if i == 0 else t for i, t in enumerate(a)]
+    kb = [t.lower() if i == 0 else t for i, t in enumerate(b)]
+    out = []
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, ka, kb, autojunk=False).get_opcodes():
+        if op == "equal":
+            out.append(html.escape(xwalk._join(b[j1:j2])))
+            continue
+        if i2 > i1:
+            out.append(f'<del class="redline">{html.escape(xwalk._join(a[i1:i2]))}</del>')
+        if j2 > j1:
+            out.append(f'<ins class="redline">{html.escape(xwalk._join(b[j1:j2]))}</ins>')
+    return re.sub(r"\s+([,.;:])", r"\1", " ".join(out))
+
+
+def _relocation_html(conn, al: str, citation: str, as_of: str, ver) -> tuple[str, str]:
+    """(banner, formerly) for an N.D.C.C. section page, from the provision
+    crosswalk. The banner stands on a section whose text was carried elsewhere:
+    a pointer with the wording changes, never a redirect. `formerly` lists, on
+    the page that took the text in, the subsections that came from a repealed
+    section. Both are empty where the table is absent or silent."""
+    ref = as_of if re.fullmatch(r"\d{4}-\d{2}-\d{2}", as_of or "") else date.today().isoformat()
+    banner = ""
+    for r in xwalk.successors(conn, al, citation):
+        eff = r["effective_date"] or ""
+        new = r["new_cite"] + r["new_pincite"]
+        url = _prov_url("ndcc", r["new_cite"]) or "#"
+        when = current_since.fmt_date(eff) if eff else "an unrecorded date"
+        verb = _RELATION_WORDS.get(r["relation"], "carried")
+        lead = ("The text of this section " + ("was" if eff <= ref else "was later")
+                + f' {verb} to <a href="{url}">{html.escape(new)}</a> by {html.escape(r["authority"] or "an act")}, '
+                + f"effective {html.escape(when)}. This section remains the citation for conduct before that date.")
+        if not r["reviewed"]:
+            lead += " The link was made by matching the text and has not been reviewed."
+        banner += f"<p>{lead}</p>"
+        if r["old_text"] and r["new_text"]:
+            banner += ('<p><b>What changed</b> (struck: this section; underlined: the new location)</p>'
+                       f'<p class="reloc-diff">{_word_diff_html(r["old_text"], r["new_text"])}</p>')
+        note = xwalk.context_note(r)
+        if note:
+            banner += f"<p>{html.escape(note)}</p>"
+    if banner:
+        banner = ('<aside class="date-note" aria-label="Where this text went">'
+                  f'<span class="date-note-label">Relocation note</span>{banner}</aside>')
+    items = []
+    for r in xwalk.predecessors(conn, al, citation):
+        eff = r["effective_date"] or ""
+        if eff > ref or (ver["effective_end"] is not None and ver["effective_end"] <= eff):
+            continue                    # the version on the page predates the move
+        url = _prov_url("ndcc", r["old_cite"]) or "#"
+        n = _construing_count(conn, r["old_cite"])
+        where = f"Subsection {r['new_pincite'].strip('()').replace(')(', ' ')}" if r["new_pincite"] else "This section"
+        cases = (f' · <a href="{url}/construing">{n} opinion{"s" if n != 1 else ""}</a> cite it under that number'
+                 if n else "")
+        items.append(
+            f'<li>{html.escape(where)}: formerly <a href="{url}">{html.escape(r["old_cite"] + r["old_pincite"])}</a>'
+            f' ({html.escape(_RELATION_WORDS.get(r["relation"], "carried").rstrip(","))} here by '
+            f'{html.escape(r["authority"] or "an act")}, effective {html.escape(current_since.fmt_date(eff) if eff else "?")}'
+            f'{"" if r["reviewed"] else "; matched by text, not reviewed"}){cases}</li>')
+    formerly = (f'<h2>Formerly</h2><ul class="formerly">{"".join(items)}</ul>' if items else "")
+    return banner, formerly
+
+
+def _ndcc_cite_link(ref: str | None) -> str:
+    """'N.D.C.C. § 1-01-49(9)' as a link to its section page (the pincite stays
+    in the text; N.D.C.C. pages carry no subsection anchors)."""
+    if not ref:
+        return ""
+    url = _prov_url("ndcc", ref.split("(", 1)[0].strip())
+    return f'<a href="{url}">{html.escape(ref)}</a>' if url else html.escape(ref)
+
+
+def _quoted_term(term: str, text: str | None = None) -> str:
+    """A defined term as the page names it: in quotation marks, and in lower
+    case where the Code uses it so. A definitions list capitalizes every term
+    because the term opens its item ("Owner" means ...), which says nothing
+    about the word. The section's own use decides: one lower-case use and the
+    term is lower case ("owner", "commission", "good faith"); used only with a
+    capital it stays as printed ("United States"). With no use to go by (a
+    term brought in by another definition), a capital inside the term is taken
+    for a proper name or an acronym and kept ("Class A authorized emergency
+    vehicles", "DNA")."""
+    shown = term
+    if term[:1].isupper():
+        uses = [m.group(0) for m in defterms._use_pattern(defterms.term_key(term)).finditer(text)] \
+            if text else []
+        if uses:
+            lower = any(u[:1].islower() for u in uses)
+        else:
+            lower = not any(c.isupper() for c in term[1:])
+        if lower:
+            shown = term[:1].lower() + term[1:]
+    return html.escape(f'"{shown}"')
+
+
+# Marking the uses of a defined term in the section text. The text is rendered
+# by a function that escapes, links and paragraphs it, so the uses are carried
+# through as private-use characters set in the raw text (one opening character
+# a term, one closing character) and turned into spans afterward. The marked
+# render must equal the plain one once the characters are taken out, or the
+# plain one is served: a mark may never change what the page says or links.
+_USE_CLOSE = "\ue000"
+_USE_OPEN0 = 0xE100
+_USE_MAX = 0x300
+_USE_ANY = re.compile("[\ue000\ue100-\ue3ff]")
+_USE_PAIR = re.compile("([\ue100-\ue3ff])([^<>\ue000\ue100-\ue3ff]+)\ue000")
+_USE_IN_TAG = re.compile("<[^>]*[\ue000\ue100-\ue3ff]")
+
+
+def _mark_uses(render, text: str, spans: dict[int, list]) -> str:
+    """`render(text)` with each use in `spans` (term number -> [(start, end)])
+    wrapped in <span class="du du-N">. Falls back to the plain render when the
+    marks would change it."""
+    plain = render(text)
+    flat = sorted((a, b, n) for n, lst in spans.items() if n < _USE_MAX for a, b in lst)
+    if not flat or _USE_ANY.search(text):
+        return plain
+    out, at = [], 0
+    for a, b, n in flat:
+        if a < at:            # uses never overlap; skip one that would
+            continue
+        out += [text[at:a], chr(_USE_OPEN0 + n), text[a:b], _USE_CLOSE]
+        at = b
+    out.append(text[at:])
+    marked = render("".join(out))
+    if _USE_ANY.sub("", marked) != plain or _USE_IN_TAG.search(marked):
+        return plain
+    marked = _USE_PAIR.sub(
+        lambda m: f'<span class="du du-{ord(m.group(1)) - _USE_OPEN0}">{m.group(2)}</span>', marked)
+    return _USE_ANY.sub("", marked)   # a use cut by a tag or a paragraph break goes unmarked
+
+
+def _deftext(t: str) -> str:
+    return html.escape(t or "").replace("\n", "<br>")
+
+
+def _defined_terms_html(conn, al: str, citation: str, text: str, as_of_date: str | None,
+                        uses: dict | None = None) -> str:
+    """The "Defined terms" block of an N.D.C.C. section page: the terms the
+    section uses that the Code defines elsewhere with a reach covering it,
+    exactly as `lookup_authority` returns them (`defined_terms.governing`).
+    One collapsed entry a term; the summary line says where it is defined and
+    how far the definition reaches. Empty when nothing governs or the tables
+    are absent.
+
+    `uses`, when a dict is passed, is filled with entry number -> [(start,
+    end)], where each use of that entry's term sits in `text`. The entry is
+    `<details id="dt-N">` and the block carries the style rule that shows the
+    `.du-N` spans (`_mark_uses`) while that entry is open."""
+    if " § " not in citation:
+        return ""
+    where: dict = {}
+    try:
+        g = defterms.governing(conn, al, citation.split(" § ", 1)[1], text or "", as_of_date, spans=where)
+    except sqlite3.Error:
+        return ""
+    if not g or not g.get("count"):
+        return ""
+
+    def pointer(inc: list) -> str:
+        out = []
+        for i in inc:
+            if "outside_the_code" in i:
+                out.append(f"<p>Defined by reference to {html.escape(i['outside_the_code'])} "
+                           f"(outside the Code; not followed).</p>")
+            elif "points_to" in i:
+                out.append(f"<p>Points to {html.escape(i['points_to'])}: {html.escape(i.get('note', ''))}.</p>")
+            else:
+                out.append(f"<p>Incorporates <b>{_quoted_term(i['term'])}</b>, {_ndcc_cite_link(i['defined_in'])}:</p>"
+                           f"<blockquote>{_deftext(i['definition'])}{' …' if i.get('definition_truncated') else ''}"
+                           f"</blockquote>"
+                           + (f"<p><b>Qualifier:</b> {html.escape(i['qualifier'])}</p>" if i.get("qualifier") else "")
+                           + pointer(i.get("incorporates", [])))
+        return "".join(out)
+
+    items, lit = [], []
+    for num, t in enumerate(g["terms"]):
+        here = where.get(defterms.term_key(t["term"])) if not t.get("via") else None
+        if here and uses is not None:
+            uses[num] = here
+            lit.append(num)
+        bits = [f"<b>{_quoted_term(t['term'], text)}</b>"]
+        if t.get("defined_in"):
+            bits.append(f"{_ndcc_cite_link(t['defined_in'])} ({html.escape(t['reach'])}"
+                        + (", implied" if t.get("reach_basis") == "implied" else "") + ")")
+        if t.get("via"):
+            bits.append(f"used in the definition of {_quoted_term(t['via'], text)}")
+        elif t.get("uses_in_section"):
+            n, h = t["uses_in_section"], t.get("hyphenated_uses", 0)
+            use = f"{n} use{'s' if n != 1 else ''}"
+            if h:
+                use += (", as a hyphenated modifier" if h == n else f", {h} as a hyphenated modifier")
+            bits.append(use)
+        body = []
+        if t.get("definition"):
+            body.append(f"<blockquote>{_deftext(t['definition'])}"
+                        f"{' …' if t.get('definition_truncated') else ''}</blockquote>")
+        elif t.get("note"):
+            body.append(f"<p>{html.escape(t['note'])}</p>")
+        elif t.get("defined_in"):
+            body.append("<p>Definition text not shown (the list is long); follow the link.</p>")
+        if t.get("qualifier"):
+            body.append(f"<p><b>Qualifier:</b> {html.escape(t['qualifier'])}</p>")
+        if t.get("condition"):
+            body.append(f"<p><b>Condition:</b> {html.escape(t['condition'])}</p>")
+        body.append(pointer(t.get("incorporates", [])))
+        for d in t.get("deemed", []):
+            body.append(f"<p><b>Deemed</b> ({_ndcc_cite_link(d['provision'])}, {html.escape(d['reach'])}):</p>"
+                        f"<blockquote>{_deftext(d['text'])}</blockquote>")
+        if t.get("also_defined"):
+            body.append("<p><b>Also defined</b> at a wider reach: " + "; ".join(
+                f"{_ndcc_cite_link(o['defined_in'])} ({html.escape(o['reach'])})" for o in t["also_defined"]) + "</p>")
+        items.append(f'<details class="defterm" id="dt-{num}"><summary>{" · ".join(bits)}</summary>'
+                     f'<div class="defterm-body">{"".join(body)}</div></details>')
+    # the tool's notes name its JSON fields; the page says the same in its own words
+    page_notes = {
+        "context_note": "A definition whose lead-in says \"unless the context otherwise requires\" (or the like) "
+                        "yields where the context requires. This list matches words; it cannot tell whether the "
+                        "context does. Each entry shows its qualifier.",
+        "condition_note": "A \"Condition\" is a clause the definition carries between the term and the verb "
+                          "(\"Park\", when prohibited, means ...). The definition holds only on that condition, "
+                          "which a word match cannot test.",
+        "deemed_note": "A \"Deemed\" line is a provision that puts something inside the term for a reach "
+                       "covering this section. It is the more specific text and can displace the general "
+                       "definition (City of Lincoln v. Johnston, 2012 ND 139, ¶¶ 9-10). Read both.",
+        "nested_note": "An entry marked \"used in the definition of\" is listed because another listed "
+                       "definition uses it, read as that definition's own section defines it. One level only.",
+        "hyphen_note": "\"As a hyphenated modifier\" means the section prints the term with a hyphen between "
+                       "its words (\"good-faith attempt\" for the defined term \"good faith\"). Whether the "
+                       "definition governs the modifier is for the reader.",
+    }
+    notes = [g["scope_note"]] + [page_notes[k] for k in page_notes if k in g]
+    if g.get("nested_not_shown"):
+        notes.append("Also used by a listed definition, not shown: " + ", ".join(g["nested_not_shown"]) + ".")
+    when = f" Each is shown as it read on {html.escape(as_of_date)}." if as_of_date else ""
+    # one rule a page: the uses of a term are shown while its entry is open
+    style = ("<style>" + ",".join(f"body:has(#dt-{n}[open]) .du-{n}" for n in lit)
+             + "{background:var(--du-bg);border-bottom:2px solid var(--du-line);"
+               "border-radius:2px;padding:0 .1em}</style>") if lit else ""
+    return (f'{style}<h2 id="defined-terms">Defined terms</h2>'
+            f'<aside class="date-note" aria-label="About the defined terms">'
+            f'<span class="date-note-label">Editorial aid, not part of the statute</span>'
+            f"<p>Terms this section uses that the Code defines elsewhere in terms that suggest application "
+            f"here. Open a term for its text.{when}</p></aside>"
+            f'<div class="defterms">{"".join(items)}</div>'
+            f'<details class="defterm-notes"><summary>How to read this list</summary>'
+            + "".join(f"<p>{html.escape(n)}</p>" for n in notes) + "</details>")
+
+
 def _prov_page(request: Request, name: str, citation: str, canon: str,
                official_fn) -> Response:
     """Phase B provision page (PLAN-web-interface §4.2) — version text
@@ -1435,6 +1704,13 @@ def _prov_page(request: Request, name: str, citation: str, canon: str,
         date_warning = corpus.version_date_warning(ver)
         if date_warning:
             since += f'<p class="date-warning">{html.escape(date_warning)}</p>'
+        # A court rule whose date, status or kind is our reading and not the
+        # court's page says so on the page, not only in the History table
+        # (which a one-version rule does not have).
+        editor = (rule_notes.editor_note_of(ver["source_authority"])
+                  if name == "rule" else None)
+        if editor:
+            since += f'<p class="date-warning">{html.escape(editor)}</p>'
         since = _date_note(since)
         history = ""
         if len(versions) > 1:
@@ -1468,12 +1744,31 @@ def _prov_page(request: Request, name: str, citation: str, canon: str,
                 t, anchors=(name == "rule"),
                 set_slug=rule_split[0] if rule_split else None,
                 resolve_ref=_intra_set_url if name == "rule" else None,
-                self_url=canon if name == "rule" else None)
+                self_url=canon if name == "rule" else None,
+                unwrap=(name == "admin"))
         # The export prints every pending version of an N.D.C.C. section in
         # one text (JT 2026-11-07): cut it at each repeated catchline + note
         # and head each later version with what its note means.
         blocks = posted_text.split_versions(text, prov["heading"]) \
             if name in corpus.NUMBERED_CODES and is_cur else None
+        defterms_html = ""
+        if name == "ndcc":
+            # the definitions in force on the date the page shows: the date
+            # asked when a version covers it, else today (the page then shows
+            # the current text)
+            dated = (re.fullmatch(r"\d{4}-\d{2}-\d{2}", as_of or "") is not None
+                     and (ver["effective_start"] or "") <= as_of
+                     and (ver["effective_end"] is None or as_of < ver["effective_end"]))
+            in_force = blocks[0]["text"] if blocks and len(blocks) > 1 else text
+            term_uses: dict = {}
+            defterms_html = _defined_terms_html(conn, al, citation, in_force, as_of if dated else None,
+                                                term_uses)
+            if term_uses:
+                # the text in force carries a span on each use of a listed term
+                # (the later posted versions, rendered by the same call, do not)
+                _plain = _paras
+                def _paras(t, _plain=_plain, _text=in_force, _uses=term_uses):
+                    return _mark_uses(_plain, t, _uses) if t == _text else _plain(t)
         if blocks and len(blocks) > 1:
             paras = web_templates.render_posted_blocks(blocks, _paras)
         else:
@@ -1508,14 +1803,19 @@ def _prov_page(request: Request, name: str, citation: str, canon: str,
             prev, nxt = _section_neighbors(name, citation)
             pager = web_templates.browse_nav(_section_nav_entry(name, prev),
                                              _section_nav_entry(name, nxt))
+        reloc_banner, reloc_formerly = (_relocation_html(conn, al, citation, as_of, ver)
+                                        if name == "ndcc" else ("", ""))
         body = f"""
 <p class="meta">{' · '.join(meta)}</p>
 {pager}
+{reloc_banner}
 <div class="prov">{paras}</div>
 <div class="counts">
   Construed by <a href="{canon}/construing">{construing} opinion{'s' if construing != 1 else ''}</a>
   · <a href="{canon}/xrefs">{xrefs_out} cross-reference{'s' if xrefs_out != 1 else ''}</a>{web_templates.regs_count_link(canon, regs_n)}
 </div>
+{reloc_formerly}
+{defterms_html}
 {since}
 {history}
 {note_html}
@@ -2075,7 +2375,8 @@ def _chapter_text_page(request: Request, entry: dict) -> Response:
                     WHERE p.corpus=? AND p.citation=?""",
                 (entry["corpus"], sec["citation"])).fetchone()
             sec["body"] = web_templates.render_provision_body(
-                row["text_content"] if row else "")
+                row["text_content"] if row else "",
+                unwrap=(entry["corpus"] == "admin"))
             sec["anchor"] = "s" + sec["num"]
         title = f"{entry['citation']} — full text"
         body = web_templates.render_chapter_text(entry, sections, canon=canon)
@@ -2286,6 +2587,13 @@ def _prov_sub(request: Request, name: str, citation: str, canon: str,
         conn.close()
 
 
+def _citation_dicts(conn, oid: int) -> list[dict]:
+    """The opinion's ``citations`` rows, for the star-page band test."""
+    return [dict(r) for r in conn.execute(
+        "SELECT citation, reporter, is_primary FROM citations "
+        "WHERE opinion_id = ?", (oid,))]
+
+
 def _cites_line(conn, oid: int) -> str:
     rows = [dict(r) for r in conn.execute(
         "SELECT citation, reporter, is_primary FROM citations "
@@ -2396,7 +2704,7 @@ def _opinion_page(conn, request: Request, row) -> Response:
   Cited by <a href="{canon}/citing">{cited_by_n} opinion{'s' if cited_by_n != 1 else ''}</a>
   · Cites <a href="{canon}/cited">{cites_out_n} authorit{'ies' if cites_out_n != 1 else 'y'}</a>
 </div>
-{web_templates.render_body(_strip_duplicate_caption(row['text_content'], row['case_name_full'] or row['case_name']), _opinion_tables(conn, oid))}
+{web_templates.render_body(_strip_duplicate_caption(row['text_content'], row['case_name_full'] or row['case_name']), _opinion_tables(conn, oid), _citation_dicts(conn, oid))}
 {f'<p class="srcs">Source: {" · ".join(srcs)}</p>' if srcs else ''}
 """
     title = f"{row['case_name']}"

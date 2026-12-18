@@ -520,6 +520,28 @@ def flag_inferred(text: str, iso: str, inferred: bool) -> str:
     return text if text.startswith(flag) else f"{flag}\n\n{text}"
 
 
+# First words of a paragraph of OURS that leads a version's authority text: a
+# reading the court's page cannot supply (an effective date taken from the
+# rule's own recital, an expiry read from a blank page, what kind of
+# instrument a page is). The rest of the authority text is the court's note
+# and is rewritten on every restamp; this paragraph is kept.
+EDITOR_MARK = "Editor's note:"
+
+
+def editor_note_of(stored: str | None) -> str | None:
+    """The editor's paragraph that leads an authority text, or None."""
+    head = (stored or "").split("\n\n", 1)[0].strip()
+    return head if head.startswith(EDITOR_MARK) else None
+
+
+def keep_editor_note(text: str, stored: str | None) -> str:
+    """``text`` behind the editor's paragraph that leads ``stored``, if any."""
+    head = editor_note_of(stored)
+    if head is None or text.startswith(head):
+        return text
+    return f"{head}\n\n{text}"
+
+
 def restamp(conn, pid: int, paras: list[Para], *, apply: bool) -> int:
     """Set every dated version's authority text from the note. Returns the
     number of versions whose text changed."""
@@ -532,6 +554,7 @@ def restamp(conn, pid: int, paras: list[Para], *, apply: bool) -> int:
             "SELECT authority, raw FROM amendments WHERE version_id = ?", (v["id"],)).fetchone()
         text = flag_inferred(text, v["effective_start"],
                              bool(cur_am) and INFERRED_MARK in (cur_am["raw"] or "").lower())
+        text = keep_editor_note(text, v["source_authority"])
         if (v["source_authority"] or "") == text and (
                 cur_am is None or (cur_am["authority"] or "") == text):
             continue

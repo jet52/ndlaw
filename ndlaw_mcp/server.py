@@ -2,6 +2,7 @@
 
 import datetime
 import importlib.metadata
+import json
 import os
 import re
 import sqlite3
@@ -14,20 +15,25 @@ from . import (ag_corpus, corpus, corpus_reports, current_since, draftcheck, fig
                tables_corpus, memo, notes, posted_text, proofread, research, rule_notes, sl_corpus, hist_corpus,
                ndji_corpus)
 from . import defined_terms as defterms
+from . import provision_crosswalk as xwalk
+from . import cite_alias
 from .db import DEFAULT_DB_PATH, get_connection
 
 # Public deployments (ndlaw.org) set NDLAW_RATE_NOTE=1 so connected LLM
 # clients are told to pace themselves. MCP has no protocol-level rate
 # negotiation, but clients DO read server instructions — this is the one
 # channel that reaches the model before it plans its tool calls. Keep the
-# numbers in sync with deploy/fail2ban/jail.d/apache-ndlaw.conf.
+# numbers in sync with deploy/fail2ban/jail.d/apache-ndlaw.conf and the
+# NDLAW_MCP_RATE budget (ratelimit.py, deploy/ndlaw-mcp-resources.conf).
 _RATE_NOTE = (
     " ETIQUETTE FOR THIS SHARED PUBLIC SERVER: it runs on modest hardware, "
     "free for everyone. Issue tool calls sequentially, not in parallel "
-    "bursts, and stay under roughly one request per second sustained "
-    "(hard per-IP limits: 60/minute, 900/15 minutes; exceeding them gets "
-    "the IP temporarily banned at the firewall — requests then fail at the "
-    "network level, not with a retryable error). Plan research to minimize "
+    "bursts, and stay under roughly one request per second sustained. "
+    "Per-IP limit: 60 tool calls a minute; past it a call returns an error "
+    "naming the seconds to wait — wait that long before the next call. An "
+    "IP that keeps calling after that error, or exceeds 900 requests in 15 "
+    "minutes, is temporarily banned at the firewall, and its requests then "
+    "fail at the network level with no retryable error. Plan research to minimize "
     "calls: prefer one targeted lookup_authority/lookup_opinion over "
     "repeated broad searches, use limit= parameters instead of paging "
     "through everything, and reuse results already in context. For bulk "
@@ -52,8 +58,10 @@ mcp = FastMCP(
         "court rules, statutes (N.D.C.C.), and administrative code (where installed): "
         "use lookup_authority for the text of a provision (with as_of_date for the "
         "version in force on a given date — for N.D.C.C. sections the dated versions "
-        "reach back to the first capture of the compiled code, 1997–2004, each with "
-        "a date_basis and a warning where the date is estimated), get_authority_history "
+        "reach back to 1997: recorded from the first capture of the compiled code "
+        "(2003–2004 for most sections), and before it inferred where no indexed act "
+        "touched the section, each with a date_basis and a warning where the date is "
+        "estimated or the start inferred), get_authority_history "
         "for its amendment history and dated versions, get_provision_xrefs for the cross-references between provisions "
         "(what a provision cites and everything that cites it, across corpora), "
         "search_authority for full-text search across these sources, and "
@@ -454,13 +462,31 @@ SHARED_CITE_NOTE = ("This reporter citation belongs to more than one opinion (We
 
 
 def _rows_for_citation(conn, cite: str) -> list:
-    """Every opinion holding ``cite``, oldest first."""
-    return conn.execute(
+    """Every opinion holding ``cite``, oldest first. A citation no opinion holds
+    is tried as an alias (``cite_alias``: a parallel the official print gives
+    one page off), which finds the opinion without being one of its cites."""
+    rows = conn.execute(
         """SELECT o.* FROM opinions o
            JOIN citations c ON c.opinion_id = o.id
            WHERE c.citation = ? ORDER BY o.date_filed, o.id""",
         (cite,),
     ).fetchall()
+    if rows:
+        return rows
+    ids = [a["opinion_id"] for a in cite_alias.aliases(conn, cite)]
+    if not ids:
+        return rows
+    return conn.execute(
+        f"SELECT * FROM opinions WHERE id IN ({','.join('?' * len(ids))}) ORDER BY date_filed, id",
+        ids).fetchall()
+
+
+def _alias_note(conn, query: str, opinion_id: int) -> dict | None:
+    """The alias record when ``query`` (a citation, or text embedding one)
+    reached ``opinion_id`` through ``citation_aliases``."""
+    q = query.strip()
+    return (cite_alias.note_for(conn, q, opinion_id)
+            or cite_alias.note_for(conn, proofread.extract_cite(q), opinion_id))
 
 
 def _name_hint(query: str, cite: str) -> str:
@@ -482,6 +508,52 @@ def _pick_by_name(rows: list, hint: str | None):
     if scored[0][0] >= 1 and scored[0][0] > scored[1][0]:
         return rows[scored[0][1]]
     return None
+
+
+_PAGE_PIN = re.compile(r"\s*,\s*(?:at\s+)?(\d{1,4})\b")
+# Between two cites of one citation string ("2018 ND 78, ¶ 7, 908 N.W.2d 732"):
+# pinpoints and commas, never a semicolon, a closing parenthesis or a sentence end.
+_PARALLEL_GAP = re.compile(r"^[\s,¶§\d\-–]*$")
+
+
+def _resolve_case_span(conn, text: str, span: dict, spans: list[dict]):
+    """``(row, rows)`` for one case citation in a draft: the opinion it names,
+    and every opinion holding the cite. ``row`` is None when no opinion holds
+    it, or when several do and nothing in the draft picks one.
+
+    A reporter page shared by several opinions (West prints a short
+    disposition on the page where another case begins: 908 N.W.2d 732 is
+    both State v. Mbulu, 2018 ND 73, and State v. Terrill, 2018 ND 78) is
+    settled, in order, by the case name written with the cite, by a parallel
+    cite in the same citation that only one of them holds, or by a page
+    pinpoint only one of them prints as a star page. Corpus report
+    f8c02d4cdac8 (2026-12-14): the first row used to win."""
+    rows = _rows_for_citation(conn, span["citation"])
+    if len(rows) <= 1:
+        return (rows[0] if rows else None), rows
+    pick = _pick_by_name(rows, span.get("antecedent"))
+    if pick is not None:
+        return pick, rows
+    ids = {r["id"] for r in rows}
+    for o in spans:
+        if o is span or o.get("kind") != "case":
+            continue
+        a, b = (o, span) if o["start"] < span["start"] else (span, o)
+        if not _PARALLEL_GAP.match(text[a["end"]:b["start"]]) or b["start"] - a["end"] > 40:
+            continue
+        owners = {r["opinion_id"] for r in conn.execute(
+            "SELECT opinion_id FROM citations WHERE citation = ?", (o["citation"],))}
+        hit = owners & ids
+        if len(hit) == 1:
+            return next(r for r in rows if r["id"] in hit), rows
+    m = _PAGE_PIN.match(text[span["end"]:span["end"] + 16])
+    first = re.search(r"(\d+)$", span["citation"])
+    if m and first and int(m.group(1)) > int(first.group(1)):
+        star = re.compile(r"\[\*{1,2}%s\]" % m.group(1))
+        hit = [r for r in rows if star.search(r["text_content"] or "")]
+        if len(hit) == 1:
+            return hit[0], rows
+    return None, rows
 
 
 def _opinion_for_citation(conn, citation: str):
@@ -569,6 +641,9 @@ def lookup_opinion(citation: str, include_text: bool = False, text_limit: int = 
         result = _opinion_summary(row)
         result["citations"] = _get_citations(conn, row["id"])
         result["text_length"] = len(row["text_content"])
+        alias = _alias_note(conn, citation, row["id"])
+        if alias:
+            result["matched_by_alias"] = alias
 
         if include_text:
             text = row["text_content"]
@@ -1113,6 +1188,8 @@ def get_citing_opinions(citation: str, limit: int = 20) -> list[dict]:
             "SELECT opinion_id FROM citations WHERE citation = ?", (citation,)
         ).fetchone()
         if not row:
+            row = next(iter(cite_alias.aliases(conn, citation)), None)
+        if not row:
             return {"error": f"No opinion found for citation: {citation}"}
         cited_id = row["opinion_id"]
 
@@ -1168,6 +1245,10 @@ def verify_citation(query: str, expected_case_name: str | None = None) -> dict:
 
         result = {"found": True, "matched_by": matched_by}
         result.update(_cite_payload(conn, row))
+        alias = _alias_note(conn, query, row["id"])
+        if alias:
+            result["matched_by"] = "citation_alias"
+            result["alias"] = alias
 
         if expected_case_name:
             result["expected_case_name"] = expected_case_name
@@ -1241,8 +1322,8 @@ def verify_quotation(citation: str, quote: str) -> dict:
                 result["error"] = f"No opinion found for: {citation}"
             return result
 
-        located = proofread.locate_quote(row["text_content"], quote)
         cite_rows = _citation_rows(conn, row["id"])
+        located = proofread.locate_quote(row["text_content"], quote, cite_rows)
         primary = proofread.primary_cite(cite_rows)
         result = {
             "found_opinion": True,
@@ -1338,7 +1419,7 @@ def get_pinpoint(
             })
             return base
 
-        located = proofread.locate_quote(text, quote)
+        located = proofread.locate_quote(text, quote, cite_rows)
         base.update(located)
         suffix = proofread.pinpoint_suffix(located)
         if suffix and primary:
@@ -1371,7 +1452,10 @@ def _scan_treatment(conn, cited_oid: int, scan_limit: int):
     ).fetchone()["n"]
     citing_rows = conn.execute(
         """SELECT o.id, o.case_name, o.date_filed, o.text_content,
-                  cb.citation AS matched_citation
+                  cb.citation AS matched_citation,
+                  (SELECT c.citation FROM citations c
+                    WHERE c.opinion_id = o.id AND c.is_primary = 1
+                    ORDER BY c.id LIMIT 1) AS citing_primary
            FROM cited_by cb
            JOIN opinions o ON o.id = cb.citing_opinion_id
            WHERE cb.cited_opinion_id = ?
@@ -1389,8 +1473,13 @@ def _scan_treatment(conn, cited_oid: int, scan_limit: int):
         signal = memo.classify_treatment(context) if context else memo.NEUTRAL
         counts[signal] += 1
         entries.append({
+            # the citing opinion's own cite; `cited_as` is the string it used
+            # for the target (corpus report b63bcdd6f60d, 2026-12-10: this
+            # field used to carry the target's cite, e.g. 2025 ND 189 for
+            # State v. Bartlette, 2026 ND 161)
             "citing_case": r["case_name"],
-            "citing_citation": r["matched_citation"],
+            "citing_citation": r["citing_primary"],
+            "cited_as": r["matched_citation"],
             "date_filed": r["date_filed"],
             "paragraph": ctx.get("paragraph"),
             "context": context,
@@ -2116,9 +2205,14 @@ def find_opinions_construing(authority: str, limit: int = 50) -> dict:
             return {"error": f"Couldn't parse a statute, court-rule, or constitutional reference from: {authority}"}
 
         if not matched:
-            return {"found": False, "authority": authority,
-                    "parsed": spec,
-                    "error": f"No opinions cite {spec['exact'] or spec['token']}."}
+            # no opinion cites it under its own number; opinions may still cite
+            # a provision whose text was carried here (provision crosswalk)
+            moved_here = _crosswalk_cite(conn, spec)
+            if not moved_here:
+                return {"found": False, "authority": authority,
+                        "parsed": spec,
+                        "error": f"No opinions cite {spec['exact'] or spec['token']}."}
+            matched = [{"normalized": moved_here, "url": None}]
 
         groups = []
         for a in matched:
@@ -2161,6 +2255,8 @@ def find_opinions_construing(authority: str, limit: int = 50) -> dict:
                     "(1889 sequential numbering) cite, era-gated by the "
                     "renumbering crosswalk."
                 )
+            if spec["kind"] == "statute":
+                group.update(_crosswalk_opinion_groups(conn, a["normalized"], limit))
             groups.append(group)
 
         result = {"found": True, "authority": authority, "parsed": spec,
@@ -2202,6 +2298,59 @@ def find_opinions_construing(authority: str, limit: int = 50) -> dict:
         return result
     finally:
         conn.close()
+
+
+def _crosswalk_cite(conn, spec: dict) -> str | None:
+    """The canonical N.D.C.C. citation `spec` names, when the provision
+    crosswalk records text carried INTO it; else None."""
+    if spec.get("kind") != "statute" or not spec.get("exact"):
+        return None
+    alias = _attached_corpora(conn).get("ndcc")
+    if not alias:
+        return None
+    return spec["exact"] if xwalk.predecessors(conn, alias, spec["exact"]) else None
+
+
+def _crosswalk_opinion_groups(conn, cite: str, limit: int) -> dict:
+    """For find_opinions_construing: the opinions citing each PREDECESSOR of an
+    N.D.C.C. section, kept apart from the section's own and labeled, and a
+    pointer from a repealed section to where its text went."""
+    alias = _attached_corpora(conn).get("ndcc")
+    if not alias:
+        return {}
+    out: dict = {}
+    preds = xwalk.predecessors(conn, alias, cite)
+    if preds:
+        groups = []
+        for r in preds:
+            ops = conn.execute(
+                """SELECT DISTINCT o.id, o.case_name, o.date_filed
+                   FROM text_citations tc JOIN opinions o ON o.id = tc.opinion_id
+                   WHERE tc.normalized = ? ORDER BY o.date_filed DESC LIMIT ?""",
+                (r["old_cite"], limit)).fetchall()
+            groups.append({
+                "predecessor": r["old_cite"] + r["old_pincite"],
+                "now_at": r["new_cite"] + r["new_pincite"],
+                "relation": r["relation"], "effective_date": r["effective_date"],
+                "authority": r["authority"], "reviewed": bool(r["reviewed"]),
+                "total_opinions": _citing_count(conn, [r["old_cite"]]),
+                "returned": len(ops),
+                "opinions": [
+                    {"oid": o["id"], "case_name": o["case_name"], "date_filed": o["date_filed"],
+                     "citations": _get_citations(conn, o["id"]),
+                     "construed": "predecessor", "cited_as": r["old_cite"]}
+                    for o in ops],
+            })
+        out["predecessor_authorities"] = groups
+        out["predecessor_note"] = (
+            "Opinions under `predecessor_authorities` cite a repealed provision whose text was "
+            "carried into this section. They construed the predecessor as it then stood and are "
+            "not counted in `total_opinions`. " + xwalk.NOT_A_REDIRECT)
+    succ = xwalk.successors(conn, alias, cite)
+    if succ:
+        out["successor"] = [xwalk.block(r, "successor", with_changes=False) for r in succ]
+        out["successor_note"] = xwalk.NOT_A_REDIRECT
+    return out
 
 
 def _version_for_date(versions, date_filed: str | None):
@@ -2280,7 +2429,23 @@ def get_notes_of_decisions(
         offset: Pagination offset into the ordered entry list.
         scan_limit: Max (most-recent) citing opinions scanned (default 300);
             aggregates cover the scanned set.
+
+    For an N.D.C.C. section that took in the text of repealed sections (the
+    provision crosswalk), ``predecessor_entries`` lists the opinions citing
+    each predecessor, labeled and apart from ``entries``: three a predecessor,
+    or up to ``limit`` when ``subsection`` names where the text now sits.
     """
+    return _notes_of_decisions(authority, subsection, order, date_from, date_to,
+                               limit, offset, scan_limit)
+
+
+PREDECESSOR_PREVIEW = 3     # entries a predecessor shown when no subsection is asked for
+
+
+def _notes_of_decisions(authority, subsection, order, date_from, date_to, limit, offset,
+                        scan_limit, *, follow: bool = True) -> dict:
+    """get_notes_of_decisions. `follow` False: do not walk the provision
+    crosswalk (the call is itself a walk to a predecessor)."""
     limit = min(limit, 100)
     scan_limit = min(scan_limit, 500)
     if order not in _NOTES_ORDERS:
@@ -2297,8 +2462,11 @@ def get_notes_of_decisions(
             return {"error": f"Couldn't parse a statute, court-rule, constitutional, "
                              f"or admin-code reference from: {authority}"}
         if not matched:
-            return {"found": False, "authority": authority, "parsed": spec,
-                    "error": f"No opinions cite {spec['exact'] or spec['token']}."}
+            moved_here = _crosswalk_cite(conn, spec) if follow else None
+            if not moved_here:
+                return {"found": False, "authority": authority, "parsed": spec,
+                        "error": f"No opinions cite {spec['exact'] or spec['token']}."}
+            matched = [{"normalized": moved_here, "url": None}]
         if len(matched) > 1:
             return {"found": False, "authority": authority,
                     "matched_authorities": [m["normalized"] for m in matched],
@@ -2579,6 +2747,46 @@ def get_notes_of_decisions(
                 )
         if date_from or date_to:
             result["date_window"] = {"from": date_from, "to": date_to}
+        if follow and ckind == "ndcc" and alias:
+            # the case law follows the text: opinions citing a predecessor,
+            # labeled; and from a repealed section, where its text went
+            groups = []
+            seen_old: set[str] = set()
+            for r in xwalk.predecessors(conn, alias, normalized, pin_filter):
+                if r["old_cite"] in seen_old:
+                    continue
+                seen_old.add(r["old_cite"])
+                sub = _notes_of_decisions(
+                    r["old_cite"], None, order, date_from, date_to,
+                    limit if pin_filter else PREDECESSOR_PREVIEW, 0, scan_limit, follow=False)
+                got = sub.get("entries", []) if sub.get("found") else []
+                for e in got:
+                    e["construed"] = "predecessor"
+                    e["cited_as"] = r["old_cite"]
+                groups.append({
+                    "predecessor": r["old_cite"] + r["old_pincite"],
+                    "now_at": r["new_cite"] + r["new_pincite"],
+                    "relation": r["relation"], "effective_date": r["effective_date"],
+                    "authority": r["authority"], "reviewed": bool(r["reviewed"]),
+                    "wording_changes": json.loads(r["diff"]) if r["diff"] else [],
+                    "total_citing_opinions": sub.get("total_citing_opinions", 0) if sub.get("found") else 0,
+                    "returned": len(got),
+                    "entries": got,
+                })
+            if groups:
+                result["predecessor_entries"] = groups
+                result["predecessor_note"] = (
+                    "`predecessor_entries` holds opinions that cite a repealed provision whose text "
+                    "was carried into this section. Each construed the predecessor's words as they "
+                    "then stood (`wording_changes` shows what the move altered) and is not counted in "
+                    "`total_citing_opinions` or ranked with `entries`. "
+                    + ("" if pin_filter else f"Up to {PREDECESSOR_PREVIEW} a predecessor are shown; "
+                       "pass subsection= (the `now_at` subsection) for the full list. ")
+                    + xwalk.NOT_A_REDIRECT)
+            succ = xwalk.successors(conn, alias, normalized)
+            if succ:
+                result["successor"] = [xwalk.block(r, "successor", with_changes=False) for r in succ]
+                result["successor_note"] = xwalk.NOT_A_REDIRECT
         return result
     finally:
         conn.close()
@@ -3185,6 +3393,57 @@ def get_provision_xrefs(
         conn.close()
 
 
+def _citing_count(conn, cites: list[str]) -> int:
+    """Distinct opinions citing any of `cites` (canonical citations)."""
+    if not cites:
+        return 0
+    marks = ",".join("?" * len(cites))
+    return conn.execute(
+        f"SELECT COUNT(DISTINCT opinion_id) AS n FROM text_citations WHERE normalized IN ({marks})",
+        cites).fetchone()["n"]
+
+
+def _relocation_fields(conn, alias: str, citation: str, as_of_date: str | None,
+                       *, with_changes: bool = True) -> dict:
+    """The provision-crosswalk blocks for one provision (N.D.C.C. issue #1).
+
+    ``successor``           where the provision's text was carried, when the
+                            move had taken effect by `as_of_date` (today if None)
+    ``later_relocated_to``  the same pointer on a lookup dated BEFORE the move:
+                            the text served is still the law on that date
+    ``predecessor``         per subsection, the repealed provision whose text
+                            now sits here, with the count of opinions that
+                            construed it under its old number
+
+    A pointer in every case, never a redirect: the caller gets the provision
+    it asked for, and is told where else to look."""
+    out: dict = {}
+    ref = as_of_date or datetime.date.today().isoformat()
+    succ = xwalk.successors(conn, alias, citation)
+    then = [r for r in succ if (r["effective_date"] or "") <= ref]
+    later = [r for r in succ if (r["effective_date"] or "") > ref]
+    if then:
+        out["successor"] = [xwalk.block(r, "successor", with_changes=with_changes) for r in then]
+    if later:
+        out["later_relocated_to"] = [xwalk.block(r, "successor", with_changes=with_changes) for r in later]
+    pred = [r for r in xwalk.predecessors(conn, alias, citation) if (r["effective_date"] or "") <= ref]
+    if pred:
+        blocks = []
+        for r in pred:
+            b = xwalk.block(r, "predecessor", with_changes=with_changes)
+            b["opinions_construing"] = _citing_count(conn, [r["old_cite"]])
+            blocks.append(b)
+        out["predecessor"] = blocks
+        out["opinions_construing_predecessors"] = _citing_count(
+            conn, sorted({r["old_cite"] for r in pred}))
+    if out:
+        out["relocation_note"] = xwalk.NOT_A_REDIRECT + (
+            " `opinions_construing` counts opinions citing this provision under its own number; "
+            "`opinions_construing_predecessors` counts those citing a predecessor, and the two are "
+            "not added together. get_notes_of_decisions lists them, labeled." if pred else "")
+    return out
+
+
 @mcp.tool()
 def lookup_authority(citation: str, as_of_date: str | None = None,
                      defined_terms: bool = True) -> dict:
@@ -3244,9 +3503,24 @@ def lookup_authority(citation: str, as_of_date: str | None = None,
     is a clause its definition carries between the term and the verb
     ("Park", when prohibited, means ...): the definition holds only on that
     condition, and the match, made by word, cannot tell whether it is met.
+    A term used as a modifier is matched across its hyphen ("good-faith
+    attempt" for "good faith"); ``hyphenated_uses`` counts those uses.
     The list is a floor: definitions in other chapters that may carry over
     under N.D.C.C. § 1-01-09, and definitions written without quotation
     marks, are not listed; ``scope_note`` says so.
+
+    Where an act repealed an N.D.C.C. section and carried its text elsewhere,
+    the repealed section returns ``successor``: the new location to the
+    subsection, the relation (word for word, or reworded), the act and date,
+    the ``wording_changes``, and a ``context_note`` where the text now sits
+    under a lead-in it did not have. Asked as of a date before the move, the
+    old text is returned with ``later_relocated_to``. The new location returns
+    ``predecessor`` for each subsection that has one, and
+    ``opinions_construing_predecessors`` beside ``opinions_construing``. These
+    are pointers, not redirects: the repealed section is the correct citation
+    for conduct before the effective date, and whether the move changed the
+    law is for the reader. ``reviewed`` false means the link was made by
+    matching text and no one has checked it.
 
     Args:
         citation: A constitutional, statutory, court-rule, or admin-code reference.
@@ -3387,6 +3661,8 @@ def lookup_authority(citation: str, as_of_date: str | None = None,
                             f" See get_authority_history for the amendment "
                             f"chronology."
                             + (f" {cw_note}" if cw_note else ""))
+                        if ckind == "ndcc":
+                            base.update(_relocation_fields(conn, alias, prov["citation"], as_of_date))
                         return base
                     pred = conn.execute(
                         f"SELECT effective_start, effective_end "
@@ -3618,6 +3894,10 @@ def lookup_authority(citation: str, as_of_date: str | None = None,
                                    if p["lineage_from"] else "")
                 for p in la_preds
             ]
+        # N.D.C.C.: where a repealed section's text went, and where a
+        # subsection's text came from (provision crosswalk; a pointer only).
+        if ckind == "ndcc":
+            result.update(_relocation_fields(conn, alias, row["citation"], as_of_date))
         # cross-link: provision → provision references (where extracted).
         if _has_xrefs(conn, alias):
             result["cross_references"] = conn.execute(
@@ -3707,6 +3987,14 @@ def lookup_authority(citation: str, as_of_date: str | None = None,
                             for s in subs
                         ],
                     }
+                    ref = as_of_date or datetime.date.today().isoformat()
+                    pin_preds = [r for r in xwalk.predecessors(conn, alias, row["citation"], pin)
+                                 if (r["effective_date"] or "") <= ref]
+                    if pin_preds:
+                        result["pinpoint"]["predecessor"] = [
+                            {**xwalk.block(r, "predecessor"),
+                             "opinions_construing": _citing_count(conn, [r["old_cite"]])}
+                            for r in pin_preds]
                 else:
                     result["pinpoint_note"] = (
                         f"Subsection {pin} is not separately indexed for "
@@ -3742,6 +4030,11 @@ def lookup_authority(citation: str, as_of_date: str | None = None,
                         for s in subs
                     ],
                 }
+                # `pincite` is the lowercase key; the rule prints some levels
+                # in capitals, and that is the form to cite (Rule 28(b)(7)(A))
+                printed = corpus.printed_pincite(conn, alias, row["citation"], tail, as_of_date)
+                if printed:
+                    result["pinpoint"]["as_printed"] = f"{row['citation']}{printed}"
             else:
                 result["note"] = (
                     f"Subsection not separately indexed for {row['citation']}; "
@@ -4193,17 +4486,27 @@ def detect_overruled_in_draft(
     """
     conn = get_connection(DB_PATH, read_only=True)
     try:
-        cites = research.extract_case_cites(draft_text)
+        spans = draftcheck.case_cite_spans(draft_text)
+        for s in spans:
+            s["antecedent"] = draftcheck.antecedent_name(draft_text, s["start"])
         resolved: dict[int, str] = {}
         unresolved: list[str] = []
-        for c in cites:
-            r = conn.execute(
-                "SELECT opinion_id FROM citations WHERE citation = ?", (c,)
-            ).fetchone()
-            if r:
-                resolved.setdefault(r["opinion_id"], c)
-            else:
-                unresolved.append(c)
+        ambiguous: dict[str, dict] = {}
+        for s in spans:
+            c = s["citation"]
+            row, rows = _resolve_case_span(conn, draft_text, s, spans)
+            if row is not None:
+                resolved.setdefault(row["id"], c)
+            elif not rows:
+                if c not in unresolved:
+                    unresolved.append(c)
+            elif c not in ambiguous:
+                ambiguous[c] = {"cited_as": c, "note": SHARED_CITE_NOTE,
+                                "candidates": [_name_candidate(conn, r) for r in rows[:10]]}
+        # a shared cite some other span in the draft settled is not ambiguous
+        for c in [c for c, a in ambiguous.items()
+                  if any(x["id"] in resolved for x in a["candidates"] if "id" in x)]:
+            del ambiguous[c]
 
         oids = list(resolved)[:max_cases]
         flagged, clear = [], []
@@ -4240,6 +4543,7 @@ def detect_overruled_in_draft(
             "flagged": flagged,
             "clear": clear,
             "unresolved": unresolved,
+            "ambiguous": list(ambiguous.values()),
             "truncated": len(resolved) > max_cases,
             "note": (
                 "Heuristic proofreading aid, NOT a still-good-law verdict. "
@@ -4247,7 +4551,10 @@ def detect_overruled_in_draft(
                 "use a treatment word about a different case — ALWAYS read each "
                 "flagged entry and the full citing opinion. `unresolved` cites "
                 "(foreign/federal or not in the corpus) were NOT checked, and an "
-                "absent flag is not assurance a case remains good law."
+                "absent flag is not assurance a case remains good law. "
+                "`ambiguous` cites are reporter pages shared by several opinions "
+                "that nothing in the draft (case name, parallel cite, pinpoint) "
+                "singles out; they were NOT checked."
             ),
         }
     finally:
@@ -4339,14 +4646,35 @@ def check_draft(
         by_cite: dict[str, list[dict]] = {}
         for c in ext["cases"]:
             by_cite.setdefault(c["citation"], []).append(c)
-        resolved_cite_to_oid: dict[str, int] = {}
+        # Resolved per SPAN, not per cite string: a reporter page shared by
+        # several opinions can name a different case at each place it is cited
+        # (_resolve_case_span; corpus report f8c02d4cdac8, 2026-12-14).
+        resolved_cite_to_oid: dict[str, int] = {}   # cites every span resolved alike
+        span_oid: dict[int, int] = {}               # span start -> opinion id
         op_info: dict[int, dict] = {}
+        ambiguous_spans: dict[str, tuple[dict, list]] = {}
         for cite, spans in by_cite.items():
-            row = conn.execute(
-                "SELECT o.* FROM citations c JOIN opinions o ON o.id = c.opinion_id "
-                "WHERE c.citation = ?", (cite,),
-            ).fetchone()
-            if row is None:
+            oids_for_cite: set[int | None] = set()
+            for s in spans:
+                row, rows = _resolve_case_span(conn, draft_text, s, ext["cases"])
+                if row is None and not rows:
+                    oids_for_cite.add(None)
+                    continue
+                if row is None:
+                    ambiguous_spans.setdefault(cite, (s, rows))
+                    oids_for_cite.add(None)
+                    continue
+                oids_for_cite.add(row["id"])
+                span_oid[s["start"]] = row["id"]
+                info = op_info.setdefault(
+                    row["id"], {"row": row, "cites": set(), "antecedents": set(),
+                                "first_span": s})
+                info["cites"].add(cite)
+                if s.get("antecedent"):
+                    info["antecedents"].add(s["antecedent"])
+            if len(oids_for_cite) == 1 and None not in oids_for_cite:
+                resolved_cite_to_oid[cite] = next(iter(oids_for_cite))
+            if oids_for_cite == {None} and cite not in ambiguous_spans:
                 if "citations" in active:
                     flags.append(_flag(
                         "S2", "unresolved_case_cite",
@@ -4357,15 +4685,23 @@ def check_draft(
                         draft_context=_draft_ctx(draft_text, spans[0]["start"],
                                                  spans[0]["end"]),
                     ))
-                continue
-            resolved_cite_to_oid[cite] = row["id"]
-            info = op_info.setdefault(
-                row["id"], {"row": row, "cites": set(), "antecedents": set(),
-                            "first_span": spans[0]})
-            info["cites"].add(cite)
-            for s in spans:
-                if s.get("antecedent"):
-                    info["antecedents"].add(s["antecedent"])
+        if "citations" in active:
+            for cite, (s, rows) in ambiguous_spans.items():
+                # another place in the draft settled this cite (e.g. the case
+                # name given once in full): a bare repeat is not flagged
+                if any(r["id"] in op_info and cite in op_info[r["id"]]["cites"]
+                       for r in rows):
+                    continue
+                flags.append(_flag(
+                    "S2", "ambiguous_shared_cite",
+                    f"Citation {cite!r} is a reporter page shared by "
+                    f"{len(rows)} opinions, and nothing with it (case name, "
+                    "parallel cite, page pinpoint) says which is meant — it "
+                    "was not checked. " + SHARED_CITE_NOTE,
+                    cited_as=cite,
+                    candidates=[_name_candidate(conn, r) for r in rows[:10]],
+                    draft_context=_draft_ctx(draft_text, s["start"], s["end"]),
+                ))
 
         if "citations" in active:
             for oid, info in op_info.items():
@@ -4509,14 +4845,27 @@ def check_draft(
                             acts=stamp["acts"],
                         ))
             if "currency" in active and prov["status"] != "active":
+                # where the text went, as a suggestion: the old cite is right
+                # for conduct before the move, so the draft is never rewritten
+                moved = (xwalk.successors(conn, alias, prov["citation"])
+                         if KIND_TO_CORPUS[kind] == "ndcc" else [])
+                suggestion = ""
+                if moved:
+                    suggestion = (
+                        " " + " ".join(xwalk.summary(r) for r in moved)
+                        + f" {prov['citation']} is the correct citation for conduct before "
+                        + (moved[0]["effective_date"] if len(moved) == 1 else "the effective date")
+                        + "; for later conduct, consider the new location. Compare the wording "
+                          "before treating the two as the same.")
                 flags.append(_flag(
                     "S4", "authority_not_active",
                     f"{prov['citation']} is {prov['status']}"
                     + (f" (a version was in force on {as_of_date})"
                        if as_of_date else "")
                     + " — confirm the draft means the provision as it stood, "
-                      "not current law.",
+                      "not current law." + suggestion,
                     cited_as=citation, status=prov["status"],
+                    **({"successor": [xwalk.block(r, "successor") for r in moved]} if moved else {}),
                 ))
             if "citations" in active and kind == "statute":
                 pins = {s["pincite"] for s in spans if s.get("pincite")}
@@ -4561,7 +4910,8 @@ def check_draft(
                 quotes_checked += 1
                 attributed_to = cite["citation"]
                 if cite["kind"] == "case":
-                    oid = resolved_cite_to_oid.get(attributed_to)
+                    oid = (span_oid.get(cite.get("ref_start", cite.get("start")))
+                           or resolved_cite_to_oid.get(attributed_to))
                     if oid is None:
                         unchecked.setdefault(
                             "quotes_with_unresolved_target", []).append(
@@ -4594,6 +4944,21 @@ def check_draft(
                                       f"{as_of_date or 'that date'} is the existing law as "
                                       f"{recital['act']} recited it when amending the section; "
                                       "no other source confirms it. Read the act.",
+                        })
+                        continue
+                    # JT 2026-12-15 (ruling 1): a version served back to 1997 on the inference
+                    # that no act touched the section cannot VERIFY a quotation for a date
+                    # before its first capture; it can only agree
+                    cap = (corpus.inferred_floor_of(prov) if cite["kind"] != "case" else None)
+                    if cap and as_of_date and as_of_date < cap:
+                        unchecked.setdefault("quotes_matching_inferred_text", []).append({
+                            "attributed_to": target_label,
+                            "quote": qt["quote"][:160],
+                            "first_captured": cap,
+                            "reason": "the quotation matches, but the text held for "
+                                      f"{as_of_date} was first captured on {cap} and is served for "
+                                      "earlier dates only because no act in the session-law index "
+                                      "touched the section before then. Confirm against the session laws.",
                         })
                         continue
                     quotes_clear += 1
@@ -5467,10 +5832,13 @@ def main():
             "(front with a TLS+auth reverse proxy; tools are read-only)",
             file=sys.stderr,
         )
-        from .concurrency import middleware_from_env
+        from . import concurrency, ratelimit
 
+        # Rate limits first (outermost): an over-budget request is refused
+        # before it waits for an in-flight slot.
         mcp.run(transport=norm, host=host, port=port,
-                middleware=middleware_from_env())
+                middleware=ratelimit.middleware_from_env()
+                + concurrency.middleware_from_env())
     else:
         mcp.run()
 

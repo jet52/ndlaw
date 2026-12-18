@@ -6,8 +6,9 @@ edition (2026), each with its text, its notes and authorities, the authorities t
 that cite it by number.
 
 Built whole by ``scripts/build_ndji.py`` from the Commission's instruction files; nothing here
-writes to it. Not distributed: the file is not in the release list, so a server without it
-answers "not installed" (and its web page 404s).
+writes to it. Distributed from v4.5.0 (JT 2026-12-18, SBAND claiming no ownership) as a clean
+copy: the Commission's words and our derived tables, nothing about how the text was obtained.
+A server without the file answers "not installed" (and its web page 404s).
 
 Canonical citations (JT 2026-11-24): ``NDJI-Civil C-2.05`` · ``NDJI-Criminal K-18.01``. The
 letter alone fixes the series, so every form the opinions and the instructions themselves use
@@ -24,7 +25,7 @@ from pathlib import Path
 from platformdirs import user_data_path
 
 NDJI_CORPUS = {"file": "ndji.db", "alias": "ndji",
-               "label": "N.D. Pattern Jury Instructions (2026 edition; local only)"}
+               "label": "N.D. Pattern Jury Instructions (2026 edition)"}
 
 SERIES = {"C": "Civil", "K": "Criminal"}
 
@@ -176,11 +177,11 @@ def instruction_answer(conn: sqlite3.Connection, spec: dict, citation: str) -> d
     return {
         "found": True, "corpus": "ndji", "citation": r["citation"], "requested_citation": citation,
         "title": r["title"], "status": r["status"], "successor": r["successor"],
-        "revision_year": r["revision_year"], "section": r["section_path"],
+        "revision_year": r["revision_year"],
         "edition": meta.get("edition"), "text": r["text"], "notes": r["notes"],
         "cites": cites, "refers_to": refers_to, "referred_by": referred_by,
         "cited_by_opinions": cited_by, "notice": NOTICE,
-        "source": meta.get("source"),
+        "source": meta.get("publisher"),
         **({"warning": " ".join(warnings)} if warnings else {}),
     }
 

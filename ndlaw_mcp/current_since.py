@@ -60,6 +60,8 @@ def _rule_clause(rule: str) -> str:
     if r.lower().startswith("effective for "):
         return ", " + r[len("effective "):]
     head = r[:1].lower() + r[1:]
+    if head.startswith("apply "):                  # a footnote's plural ("Sections 1 and 2 apply ...")
+        head = "applies " + head[len("apply "):]
     if head.startswith(("applies", "retroactively")):
         return "; by its terms it " + head
     return "; by its terms it is " + head
@@ -114,6 +116,11 @@ def sentence(stamp: dict | None, today: date | None = None) -> str | None:
         return (f"Current text effective by {when} ({acts}), or earlier on a certification "
                 f"the act provides for. {_CAVEAT}")
     tail = ""
+    if basis == "referendum":
+        # JT 2026-12-15: a referred measure, suspended by the petition and law again thirty days
+        # after the voters approved it; the stamp's rule holds the history in full
+        hist = f" {rule.rstrip('.')}." if rule else ""
+        return f"Current text in force since {when} ({acts}).{hist} {_CAVEAT}{_pending(stamp, today_iso)}"
     if basis == "expiry":
         # Stage 2 ruling 28 (2026-11-08): the text in force is what remained when a temporary
         # amendment expired on its act's own clause — the act is named as the one that
@@ -136,7 +143,45 @@ def sentence(stamp: dict | None, today: date | None = None) -> str | None:
         tail = ", on a condition the act states"
     elif rule and ("applicability" in basis or "retroactive" in basis):
         tail = _rule_clause(rule)
-    return f"Current text effective {when} ({acts}){tail}. {_CAVEAT}{_pending(stamp, today_iso)}"
+    return f"Current text effective {when} ({acts}){tail}. {_not_met(stamp)}{_CAVEAT}{_pending(stamp, today_iso)}"
+
+
+# An act whose contingency failed for a reason the general sentence does not tell. S.B. 2015 was
+# held void in whole: 2023 ND 185, ¶ 45 ("We conclude S.B. 2015 violates N.D. Const. art. IV,
+# § 13 and is void"), read from the opinion 2026-12-15.
+_NOT_MET_WORDS = {
+    "2023/47": ("S.L. 2023, ch. 47 would have changed the section on January 1, 2024 on a certification "
+                "that was not made, and the act was held void (2023 ND 185); it did not change this date. "),
+}
+
+
+# A void act named the section (`void-act:<session>/<chapter>`, JT 2026-12-15): the words where
+# the stamp is the reenacting act's, and where it is another act's of the same months.
+_VOID_WORDS = {
+    "2023/47": ("S.L. 2023, ch. 47 made this change first and was held void (2023 ND 185); the date is the "
+                "reenacting act's. ",
+                "The text also carries a change made by S.L. 2023, ch. 47, which was held void (2023 ND 185) "
+                "and reenacted by the special session effective October 25, 2023. "),
+}
+
+
+def _not_met(stamp: dict) -> str:
+    """A later act reenacted the section on a contingency that was not met (the
+    `contingency-not-met:<session>/<chapter>` flag; S.L. 2023 (sp.), ch. 644, JT 2026-12-15)."""
+    out = []
+    for f in (stamp.get("flags") or "").split():
+        if f.startswith("contingency-not-met:"):
+            key = f.split(":", 1)[1]
+            sess, _, ch = key.partition("/")
+            act = f"S.L. {sess[:4]}{' (sp.)' if 'ss' in sess else ''}, ch. {ch}"
+            out.append(_NOT_MET_WORDS.get(key) or (
+                f"{act} reenacted the section to take effect earlier on a certification "
+                f"that was not made; it did not change this date. "))
+    for f in (stamp.get("flags") or "").split():
+        if f.startswith("void-act:") and f.split(":", 1)[1] in _VOID_WORDS:
+            first, also = _VOID_WORDS[f.split(":", 1)[1]]
+            out.append(first if "(sp.)" in (stamp.get("acts") or "") else also)
+    return "".join(out)
 
 
 def _ceiling(stamp: dict) -> tuple[str, str] | None:

@@ -8,6 +8,260 @@ repository is the serve-only runtime and its deployment/auto-update tooling.
 Per-release database corrections are summarized in the corresponding GitHub
 Release notes. This repository does not carry the development-correction history.
 
+## v4.5.0 — 2026-12-18
+
+**Opinions through 2026 ND 227.** No opinion was filed in the week since
+v4.4.0. With the four 1902 opinions described below, the corpus holds 20,177
+opinions (20,173 in v4.4.0), with 127,826 citation links between them.
+
+**North Dakota Pattern Jury Instructions.** A new corpus, `ndji.db`: the
+Pattern Jury Instruction Commission's civil (C-) and criminal (K-)
+instructions, 2026 edition, 748 instructions and the six introductory pages.
+`lookup_authority` takes the citation in its usual forms (`NDJI-Civil C-2.05`,
+`N.D.J.I. K-18.01`, `N.D.J.I. Civ. No. 17.05`) and returns the instruction, the
+Commission's notes on use, the authorities the notes cite (linked where this
+server holds them), related instructions, and the opinions that cite it by
+number, with a flag on any opinion decided before the instruction's last
+revision, since that opinion applied an earlier text. The ten charge and
+verdict forms printed as images are given as text. `search_authority` searches
+the instructions when asked with `corpus_name='ndji'`, and each instruction has
+a page at `/ndji/<number>`. As the Commission's charter requires, the
+instructions are published only for the benefit of the bench and bar, and
+publication implies neither approval nor authoritative construction by the
+Supreme Court. Only the 2026 edition is held; a number used before the C-/K-
+scheme (opinions through the late 1990s) is reported as not mapped.
+
+**Where a repealed Century Code section went.** When the Legislative Assembly
+repeals a section and re-enacts its words elsewhere, `lookup_authority` now
+names the successor (`successor`, or `later_relocated_to` for a section looked
+up as of an earlier date) and, from the other side, the predecessor and the
+opinions that construed it (`predecessor`, `opinions_construing_predecessors`).
+`find_opinions_construing` and `get_notes_of_decisions` add the predecessor's
+opinions, labeled as such; `check_draft` suggests the successor when a draft
+cites a repealed section; and a section's page shows a relocation note with a
+redline and a "Formerly" list. A link is a pointer, never a redirect: the
+repealed text is still what is served for its own dates. This release carries
+112 links from acts of 2005 through 2025, each read and accepted, among them the
+fourteen title 1 definitions that S.L. 2025, ch. 64 gathered into § 1-01-49.
+Repeals before the 2005 session are not examined, and a move spread across two
+acts is not found.
+
+**Defined terms: section pages, hyphenated uses, and dates before August 2025.**
+A Century Code section's page now lists the defined terms that apply to it,
+the same list `lookup_authority` returns; opening a term highlights each use of
+it in the section. A term now also matches where its words are joined by a
+hyphen ("good-faith purchaser"). And a lookup dated before August 1, 2025 now
+finds the title 1 definitions the 2025 act moved into § 1-01-49 (children,
+paper, several, verdict and the rest), which the index had limited to chapter
+1-01 while they sat in their old sections.
+
+**District local rules.** The fifteen local rules and administrative policies
+the court publishes for its eight judicial districts are in the rules corpus,
+each with its dated versions, cited with the district spelled out:
+`N.D. Local Ct. R. Southeast 91-1`, `N.D. Local Ct. R. East Central 4`. Nine
+are in force; six are closed (expired or repealed), and for four of those the
+court still prints the text, as this corpus does. Administrative Rule 9's two
+attachments are separate provisions: `N.D. Sup. Ct. Admin. R. 9 Appendix Jury
+Standards` and `N.D. Sup. Ct. Admin. R. 9 Jury Selection Plan`. Where a date, a
+status or the kind of instrument is this project's reading and not the court's
+page (four provisions), the record says so in a paragraph that begins
+"Editor's note:", in the tools' `source_authority` and on the rule's page.
+
+**Special sessions since 1997 are read in full.** The special sessions of 2001,
+2003, 2011 and 2016 had been indexed by chapter only. Their acts are now read
+like any session's from 1997 on: each act's sections, the Century Code sections
+it amended or created, and its effective date. That corrects the history of 68
+Code sections, most of them amended by Senate Bill No. 2421 of the May 2003
+special session (S.L. 2003 (sp.), ch. 667). The earliest stored text of a
+section such as § 15.1-27-06 had been dated from July 1, 2001; it holds the
+2003 act's change and now dates from July 1, 2003. Ten "Current text effective"
+lines change, and § 39-24-04 gains the text that was in force from December
+2004 to August 2005. Six resolutions of special sessions that had been listed
+as enacted chapters are listed as resolutions, and
+three acts whose later sections had been cut off (S.L. 1999, ch. 474; 2015,
+ch. 297; 2021, ch. 171) now show all of them.
+
+**Century Code text for dates back to 1997.** A section whose earliest copy
+of the compiled Code dates from 2003 or 2004 used to answer "no text held" for
+any earlier date. For 15,774 sections the session-law index, which begins with
+the 1997 session, holds no act that amended, created or repealed the section
+before that copy was made. Those sections now return that text for any date
+from January 1, 1997, with a warning that the start is inferred, not recorded,
+and the date of the copy. `check_draft` will not verify a quotation against
+such a version for a date before the copy; it reports the match and says why
+it is unconfirmed. 492 sections first copied in those years are held back,
+458 of them because a second reading of the 1997–2003 volumes says an act of
+those years created the section.
+
+**Four corrections to how Code versions are dated.** Where the earliest copy
+of a section predates an act that was then pending, the text is dated from
+the act before it (82 sections). A section an act created is no longer shown
+as in force from the day its text was posted, ahead of the act's effective
+date (138 sections). Twenty public-employee retirement sections had been
+credited to S.L. 2023 (sp.), ch. 644, which was to take effect on a date the
+retirement board would certify before January 1, 2025; no date was certified,
+and the text took effect that day under S.L. 2023, ch. 514, which the page now
+names. And the 2012 referendum on S.L. 2011 (sp.), ch. 580 is in the record:
+N.D.C.C. § 15-10-46.1 shows as suspended from February 7 to July 12, 2012, and
+§ 15-10-46 as in force again for those months.
+
+**An act held void is no longer credited.** Senate Bill No. 2015 of 2023 (S.L.
+2023, ch. 47) was held void in *Board of Trustees of the N.D. Public Employees
+Retirement System v. N.D. Legislative Assembly*, 2023 ND 185, 996 N.W.2d 873.
+Fourteen Code
+sections had versions dated from that act. Each is now dated from the October
+2023 special-session act that reenacted the change (effective October 25, 2023,
+several of them retroactive to July 1). For §§ 54-06-14.7, 54-52-03 and
+54-63.1-04, where the void act alone had changed the text, the earlier text is
+served through October 24, 2023, with a note that the Code printed the void
+act's text in the meantime. A lookup of S.L. 2023, ch. 47 says it was held void
+and lists its sections without dates.
+
+**Rate limits answered with a 429, not a ban.** ndlaw.org pages past 40 a
+minute from one address now get HTTP 429 with a `Retry-After` header, and MCP
+tool calls past 60 a minute get a "wait N seconds" result, where before the
+server's firewall banned the address for ten minutes on every name. Redirects
+no longer count against the page limit.
+
+**MCP sessions expire.** The HTTP server kept every MCP session in memory
+until it restarted, including an orphan the protocol library opened for each
+request that arrived without a session. Five days after a restart the server
+was holding about 600 MB. The server now requires mcp 1.30.0 or later, which
+ends a session after 30 minutes with no request (an upstream security fix), and
+fastmcp 3.4.16 or later; it stays below the next major version of each. A
+client that comes back later is told the session is gone and opens a new one,
+as it already does after a restart.
+
+**Shared reporter pages in the draft tools.** West sometimes prints a short
+disposition on the page where another opinion begins, so one N.W. citation
+belongs to two cases (908 N.W.2d 732 is both *State v. Mbulu*, 2018 ND 73, and
+*State v. Terrill*, 2018 ND 78). `detect_overruled_in_draft` and `check_draft`
+took whichever came first. They now settle such a page by the case name written
+with it, a parallel citation in the same cite, or a page pinpoint only one of
+the opinions prints; where nothing in the draft decides it, they say so
+(`detect_overruled_in_draft`: a new `ambiguous` list; `check_draft`: a new flag,
+`ambiguous_shared_cite`) instead of guessing. `check_draft` also no longer
+reports a false case-name mismatch for the second case in a list ("*A*, …, and
+*B*, …").
+
+**Changed output: `check_treatment`'s `citing_citation`.** It had carried the
+citation the citing opinion used for the target, which is the target's own
+cite. It is now the citing opinion's own primary citation; the string the
+citing opinion used is in a new field, `cited_as`.
+
+**Rule subdivisions as the rule prints them.** A lookup of a rule subdivision
+answers the same whether the request writes `N.D.R.App.P. 28(b)(7)(A)` or
+`28(b)(7)(a)`, and its `pinpoint` now carries `as_printed`, the path in the
+rule's own capitals, which is the form to cite. `pincite` remains the lowercase
+key.
+
+**Administrative Code pages read as paragraphs.** N.D.A.C. text copied from the
+Legislative Council's PDFs broke lines mid-sentence; section pages now join
+those lines for display. The stored text is unchanged.
+
+**Italic abbreviations in case names.** The period of a business or
+government abbreviation that closes an italic case name now sits inside the
+italics, as the 12-10 release did for *Id.*: *Smith v. Jones Co.*, *Dep't of
+Transp.*, *Altru Health Sys.* 10,987 places in 2,858 opinions, from a closed
+list of 43 abbreviations (*Inc.*, *Co.*, *Corp.*, *Ltd.*, *Ins.*, *Dist.*,
+*Bd.* and the like) and *Ibid.* No word changed. Reading the text again
+afterwards, 11,122 citations gained the name of the case they cite.
+
+**Initials in italic case names.** The same rule now reaches a caption that
+ends in a party's initials: *In re G.R.H.*, *Interest of R.A.S.*, with the last
+period inside the italics. 2,943 places in 918 opinions, most of them juvenile,
+guardianship and discipline cases. State abbreviations at the end of a name
+(*N.D.*, *U.S.*) are left for a later read, 137 places.
+
+**Brackets inside italics.** A square bracket marks the Court's own alteration
+and is set roman, while the words inside keep their typeface: *Red Arrow*
+[*Towbar Sales Co.*], not the whole phrase in one italic run. 516 runs in 402
+opinions were split at their brackets; no word changed. About 290 lines whose
+italic marks are out of step are left for a reading against the Court's
+archived pages. New opinions are stored the same way.
+
+**Citations in the Court's own form.** Where an opinion from 1997 on cites a
+case from another court, West's report often adds a parallel citation the
+Court did not print, and the added citation had come into the text here: the
+Court's `269 U.S. 372, 380 (1926)` read `269 U.S. 372, 380, 46 S.Ct. 160,
+162, 70 L.Ed. 317 (1926)`. In 1,377 places across 629 opinions the citation
+is now the one on the Court's own page. In 312 of them the Court's
+parenthetical is restored as well: West drops the court from `(Minn. 1972)`
+when it adds the official report, so removing the parallel alone would have
+left a citation naming no court. A place was changed only where the passage,
+with the addition removed, matches the Court's page letter for letter; 129
+places that differ in some further way wait for a reading by hand.
+
+**Reporter citations for 23 recent opinions.** Twenty-three opinions of 2019
+through 2026 had no North Western citation on record though each has been
+reported. They now carry it, so a lookup by `7 N.W.3d 302` finds the
+opinion and its page markers can be tied to a reporter.
+
+**Italic runs around signals and commas.** In 183 places across 89 opinions
+the italics around a citation were set a word off: the signal and both commas
+italic and the case name roman, or the comma after a name italic (*Scott,*
+for *Scott*,). They now follow the Court's page: signal italic, name italic,
+commas roman.
+
+**A parallel citation the printed volume gives one page off.** Volume 77 of
+the North Dakota Reports prints, under three captions, a North Western
+citation one page past the page the opinion begins on (42 N.W.2d 217 for an
+opinion at 216; also 43 N.W.2d 373 and 45 N.W.2d 493). A reader holding the
+volume looks up the printed page, so it now finds the opinion, on the site
+and in `lookup_opinion` and `verify_citation`, which say that it matched by
+an alias. It is not added to the opinion's citations.
+
+**A bracketed number the Court itself printed.** 2023 ND 23 quotes a finding
+that gives two account numbers as `[*9919]` and `[*7773]`. They had the shape
+of this site's page markers and were read as pages. A bracketed number is now
+a page marker only if it falls in the page range of its own opinion's
+reporter citation; the two display as the Court printed them, and a quotation
+checked after them reports the right page.
+
+**Corrections to the text and records of opinions.**
+- *Geiger v. State*, 2026 ND 215: the Clerk's substitute pages 3 and 4, filed
+  December 16, 2026, replace paragraphs 10 through 12, and the opinion records
+  the substitution date.
+- N.D. Reports volumes 60–66 (1930–1936): the electronic text checked against
+  two readings of the printed page, 154 edits in 119 opinions, and a second pass
+  over citations, numbers and words in 338 opinions. Where the print itself errs
+  the print is kept and the error is recorded.
+- *Cass County Drain* companions, 11 N.D. 519–525 (1902): the printed volume
+  holds twelve one-paragraph opinions following *Turnquist v. Commissioners*;
+  four that were missing are added (Ole Monson, Robert J. Percy, Nels Peterson,
+  Charles P. Safe), and five others are re-dated from mid-1903 to November 12,
+  1902, a date inferred from the volume, with the panel corrected.
+- The dash the court printed between words (`relief—the plaintiff must`),
+  which West's text had flattened to a hyphen, is restored at 1,927 places
+  in 756 opinions, with the comma the print sets before some of them
+  (`requires,—what`) where a read of the page image confirms it.
+- The closing "concur" line of 71 opinions in 45–79 N.D. (1920–1952) now names
+  the judges the printed volume names; most had added the opinion's own author.
+- The author of 19 opinions of 1920–1952 is corrected to the judge the printed
+  volume names at the head of the opinion; two of them are per curiam. In 10
+  opinions of the same years the closing "concur" line gains a judge the
+  printed volume names, in 9 of them the opinion's own author.
+- The surrogate-judge line of 168 opinions from 1965–1996 now reads as the
+  court's own records print it.
+- Three Court of Appeals summary affirmances of 1988–89 gain their dockets,
+  panels and dispositions, and two of them a corrected case type.
+- Twelve maps and diagrams in five opinions (2018–2026) are now anchored where
+  the slip prints them, and several quoted lists and citations put back in the
+  court's order.
+- Seven opinions of 2024–2026 now carry the text the Court substituted or
+  corrected after first filing: 2024 ND 20, 113 and 227, 2025 ND 46, 129 and
+  139, and 2026 ND 1. They had been served as first filed. 2024 ND 113 is
+  re-dated to June 6, 2024, the day it was filed; July 3 was the day pages
+  were substituted. One more, 2025 ND 116, is still served as first filed
+  and will be corrected in the next release.
+- Words out of order in recent opinions. In 66 opinions from mid-2019 on, a
+  phrase, a list label or a line of a quotation stood a few words from where
+  the court's slip prints it (`'[A] dismissal without prejudice is Scheer v.
+  Altru Health System, ordinarily not appealable.'`; a quoted statute whose
+  labels `1. 2. 3. 4.` came before four unlabelled items). All 1,949 opinions
+  from 2019 ND 55 on were compared with two readings of the slip, and 122
+  passages are set back in its order, with no word added or removed.
+
 ## v4.4.0 — 2026-12-10
 
 **Opinions through 2026 ND 227.** The eight opinions filed December 10, 2026

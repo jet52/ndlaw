@@ -66,7 +66,7 @@ _NAME_PARTICLES = {"of", "the", "and", "ex", "rel.", "de", "la", "van", "von"}
 # leads of real captions ("In re …", "Matter of …").
 _NAME_LEAD_JUNK = re.compile(
     r"^(?:[Ss]ee(?:,? e\.g\.,?| also)?|E\.g\.,?|Accord,?|Cf\.|[Qq]uoting|"
-    r"[Cc]iting|[Cc]ompare|Under|Following|As|And|But|In)\s+(?!re\b|the Matter\b)")
+    r"[Cc]iting|[Cc]ompare|Under|Following|As|[Aa]nd|[Bb]ut|or|In)\s+(?!re\b|the Matter\b)")
 
 
 def _strip_lead_junk(name: str) -> str | None:
@@ -302,6 +302,9 @@ def id_reference_spans(text: str, cites: list[dict]) -> list[dict]:
                 "start": m.start(), "end": m.end(), "kind": prev["kind"],
                 "citation": prev["citation"], "via_id": True,
                 "pincite": prev.get("pincite"),
+                # the citation this Id. points back to, so a shared-page cite
+                # resolved for that span resolves the same way here
+                "ref_start": prev["start"],
             })
     return out
 

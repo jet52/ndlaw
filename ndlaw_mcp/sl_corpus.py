@@ -133,6 +133,17 @@ def chapter_answer(conn: sqlite3.Connection, spec: dict, requested: str, *, row=
                                         "and measures, after the acts."}[ch["status"]])
     if ch["effective_basis"] == "varies":
         warnings.append("The act's sections take effect on different dates; see sections_affected.")
+    # an act, or some of its sections, hung on a contingency that was not met (JT 2026-12-15:
+    # S.L. 2023 (sp.), ch. 644; S.L. 2023, ch. 47, § 66): those rows carry no date and say why
+    for (why,) in conn.execute(
+            "SELECT DISTINCT effective_note FROM sl.sl_affected WHERE chapter_id = ? "
+            "AND effective_basis = 'contingent-not-met' AND effective_note IS NOT NULL", (ch["id"],)):
+        warnings.append(f"Sections-affected rows marked contingent-not-met did not take effect under this act: {why}.")
+    # an act held void in whole (JT 2026-12-15: S.L. 2023, ch. 47): nothing in it took effect
+    if ch["effective_basis"] == "held-void":
+        warnings.append(f"This act was HELD VOID and changed nothing: {ch['effective_note']}. Its "
+                        "sections-affected rows are listed undated; the acts that reenacted its provisions "
+                        "carry the dates.")
     if ch["parse_flag"]:
         warnings.append("The act-section list is incomplete: the parse missed a section heading.")
     secs = conn.execute("SELECT * FROM sl.sl_sections WHERE chapter_id = ? ORDER BY section_no", (ch["id"],)).fetchall()

@@ -75,7 +75,7 @@ CREATE TABLE IF NOT EXISTS defined_terms (
     term TEXT NOT NULL,                 -- as printed, without the quotation marks
     term_key TEXT NOT NULL,             -- lower case, single spaces
     verb TEXT NOT NULL,                 -- means | includes | does not include | ':' ...
-    form TEXT NOT NULL,                 -- list | inline | deemed
+    form TEXT NOT NULL,                 -- list | inline | deemed | hand
     scope_basis TEXT NOT NULL,          -- stated | implied | unresolved
     scope_raw TEXT,                     -- the reach as printed, NULL when implied
     qualifier TEXT,                     -- "unless the context otherwise requires", as printed
@@ -158,6 +158,40 @@ _DEEM_REACH = re.compile(
 # the code. Nothing here is read off the text, so the list is closed; a fourth
 # section is a ruling, not an edit.
 CODE_WIDE_SECTIONS = frozenset({"1-01-32", "1-01-33", "1-01-37"})
+
+# The same reach for nine sections of chapter 1-01 that S.L. 2025, ch. 64
+# repealed on August 1, 2025, when it set their definitions down in
+# § 1-01-49: "children" (§ 1-01-18), "paper" (-27), "several" (-29), "third
+# persons" (-30), "compound interest" (-36), "verdict" (-41), "verified"
+# (-42), "decree" (-46), "population" (-47). Headed "Definition" and stating
+# no reach, they were read as defining their words for chapter 1-01 alone,
+# so a lookup dated before the repeal listed none of them anywhere else. JT
+# 2026-12-14: they reach the code, as the three above do. They are every
+# quoted-term definition in chapter 1-01 that had the chapter's reach, in any
+# version, and all nine are repealed, so this list is closed too. They carry
+# no qualifier but their own: they stood outside § 1-01-49 and its "unless
+# the context otherwise requires". Kept apart from CODE_WIDE_SECTIONS
+# because that list also turns on the sentence-by-sentence reading.
+CODE_WIDE_REPEALED = frozenset({"1-01-18", "1-01-27", "1-01-29", "1-01-30", "1-01-36",
+                                "1-01-41", "1-01-42", "1-01-46", "1-01-47"})
+
+# Four more that ch. 64 repealed define their term without quotation marks at
+# the head, which the extractor does not read: "A valuable consideration
+# means ...", "Good faith shall consist in ...". Entered by hand (JT
+# 2026-12-14), form 'hand'. Their text is repealed and cannot change, so the
+# entries need no upkeep; the unquoted definitions still in force
+# (§§ 1-01-15, -17, -19, -23, -24, -31, -38, -44, 1-02-36) wait for the
+# extractor. An entry is made only for a version whose text uses the term,
+# and its text is the section's. § 1-01-40 states its own reach and
+# qualifier; the others state neither.
+#   section -> (terms as printed, verb, reach as printed, qualifier)
+HAND_DEFINITIONS = {
+    "1-01-20": (("valuable consideration", "value"), "means", None, None),
+    "1-01-21": (("Good faith",), "shall consist in", None, None),
+    "1-01-40": (("coal",), "means", "the laws of this state",
+                "unless a contrary intention plainly appears"),
+    "1-01-45": (("corporate surety",), "is", None, None),
+}
 
 # § 1-01-33 is running prose: a later sentence opens a definition of its own
 # (`... a calendar month. The word "year" means twelve consecutive months.`),
@@ -348,7 +382,7 @@ def extract(section: str, heading: str | None, text: str,
         if raw is None:
             basis = "implied"
             parts = section.split("-")
-            if section in CODE_WIDE_SECTIONS:
+            if section in CODE_WIDE_SECTIONS or section in CODE_WIDE_REPEALED:
                 scopes = [("code", "")]
             else:
                 scopes = [("chapter", "-".join(parts[:-1]))] if is_def_section else [("section", section)]
@@ -435,6 +469,13 @@ def extract(section: str, heading: str | None, text: str,
                 if (pin, term_key(term)) not in seen and not any(
                         d.term_key == term_key(term) and d.form == "list" for d in defs):
                     add(term, pin, m.group(7), "inline", raw, q.group(1).strip(" ,") if q else None, body, pin)
+    if section in HAND_DEFINITIONS:
+        terms, verb, raw, qual = HAND_DEFINITIONS[section]
+        for term in terms:
+            if ("", term_key(term)) not in seen and _use_pattern(term_key(term)).search(text):
+                seen.add(("", term_key(term)))
+                defs.append(Definition(term, "", verb, "hand", "stated" if raw else "implied", raw, qual,
+                                       text.strip(), [("code", "")], references(text)))
     if known_terms:
         defs += deemed(section, text, subsections, known_sections, known_terms, own_code)
     return defs
@@ -608,6 +649,10 @@ NESTED_NOTE = ("Entries marked `via` are terms that another listed definition us
 CONDITION_NOTE = ("An entry's `condition` is a clause its definition carries between the term and the "
                   "verb (\"Park\", when prohibited, means ...). The definition holds only on that "
                   "condition; this service matches the word and cannot tell whether it is met.")
+HYPHEN_NOTE = ("`hyphenated_uses` counts the uses of a term printed with a hyphen between its words "
+               "(\"good-faith attempt\" for the defined term \"good faith\"); `matched_form` "
+               "\"hyphenated\" means every use in the section is of that kind. The term is then a "
+               "modifier, and whether the definition governs it is for the reader.")
 SCOPE_NOTE = ("Only definitions whose own stated reach covers this section are listed (its "
               "section, chapter, title, or the whole code). A definition in another chapter may "
               "still carry over under N.D.C.C. § 1-01-09 unless a contrary intention plainly "
@@ -623,15 +668,30 @@ def has_tables(conn, alias: str = "") -> bool:
         return False
 
 
+# Between the words of a term: white space, or one hyphen. A term of two words
+# used as a modifier is printed with a hyphen ("an unsuccessful, good-faith
+# attempt", N.D.C.C. § 38-08-08(3)(c), is a use of "good faith"). The guards
+# outside the term stay, so a term never matches inside a longer compound
+# ("non-motor-vehicle" is no use of "motor vehicle").
+_WORD_GAP = r"(?:[\s\u00a0]+|-)"
+
+
 def _use_pattern(key: str) -> re.Pattern:
-    """The term as a whole phrase, any case, with a regular plural or possessive."""
+    """The term as a whole phrase, any case, with a regular plural or possessive;
+    the words of a term may be joined by a hyphen in place of the space."""
     words = [re.escape(w) for w in key.split()]
     last = words[-1]
     if re.search(r"[a-z]$", key):
         if key.endswith("y") and not re.search(r"[aeiou]y$", key):
             last = f"(?:{last}|{re.escape(key.split()[-1][:-1])}ies)"
         last += r"(?:e?s)?(?:'s|\u2019s|s'|s\u2019)?"
-    return re.compile(r"(?<![\w-])" + r"[\s\u00a0]+".join(words[:-1] + [last]) + r"(?![\w-])", re.I)
+    return re.compile(r"(?<![\w-])" + _WORD_GAP.join(words[:-1] + [last]) + r"(?![\w-])", re.I)
+
+
+def is_hyphenated_use(key: str, matched: str) -> bool:
+    """True when `matched`, a use of the term `key`, joins the term's words with
+    a hyphen the term itself does not have ("good-faith" for "good faith")."""
+    return matched.count("-") > key.count("-")
 
 
 def condition(text: str) -> str | None:
@@ -816,7 +876,7 @@ class _Reader:
 
 
 def governing(conn, alias: str, section: str, text: str, as_of_date: str | None = None,
-              *, with_text: bool = True) -> dict | None:
+              *, with_text: bool = True, spans: dict | None = None) -> dict | None:
     """The defined terms a section uses, each with the definition that reaches it.
 
     `section` is the section number ('39-08-01'); `text` its text. A definition
@@ -838,6 +898,9 @@ def governing(conn, alias: str, section: str, text: str, as_of_date: str | None 
                     it (one level; terms defined for the whole code are not
                     brought in this way)
 
+    `spans`, when a dict is passed, is filled with term key -> [(start, end)],
+    the offsets in `text` of each use counted (the section page marks them).
+
     Returns None when the tables are absent."""
     if not has_tables(conn, alias):
         return None
@@ -855,9 +918,11 @@ def governing(conn, alias: str, section: str, text: str, as_of_date: str | None 
             v.sort(key=lambda r: (_RANK[r["kind"]], r["citation"], r["pincite"]))
         return defs, deem
 
-    def uses(body: str, keys, spend=(), *, start: int = 0, names: bool = True) -> list[tuple[str, int]]:
-        """(term key, count) for the keys `body` uses from `start` on; longest
-        phrase first, a matched span spent. `spend`: keys that take their span
+    def uses(body: str, keys, spend=(), *, start: int = 0, names: bool = True,
+             where: dict | None = None) -> list[tuple[str, int, int]]:
+        """(term key, count, hyphenated count) for the keys `body` uses from
+        `start` on; longest phrase first, a matched span spent. The third
+        number counts the uses printed with a hyphen between the term's words. `spend`: keys that take their span
         and are not reported ("United States" is not a use of "state").
         `names=False` leaves out a capitalized word that follows another
         capitalized word: a proper name ("the Federal Food, Drug and Cosmetic
@@ -866,7 +931,7 @@ def governing(conn, alias: str, section: str, text: str, as_of_date: str | None 
         out = []
         keys = set(keys)
         for key in sorted(keys | set(spend), key=lambda k: (-len(k), k)):
-            n = 0
+            n = hyph = 0
             for m in rd.pattern(key).finditer(body, start):
                 if not any(spent[m.start():m.end()]):
                     spent[m.start():m.end()] = [True] * (m.end() - m.start())
@@ -876,8 +941,11 @@ def governing(conn, alias: str, section: str, text: str, as_of_date: str | None 
                             r"\b[A-Z][\w'’\-]*,?(?: and| of)?[ \u00a0]+$", body[:m.start()]):
                         continue
                     n += 1
+                    hyph += is_hyphenated_use(key, m.group(0))
+                    if where is not None and key in keys:
+                        where.setdefault(key, []).append((m.start(), m.end()))
             if n and key in keys:
-                out.append((key, n))
+                out.append((key, n, hyph))
         return out
 
     def entry(key: str, cands: list, deems: list, give_text: bool) -> dict:
@@ -922,7 +990,7 @@ def governing(conn, alias: str, section: str, text: str, as_of_date: str | None 
         return e
 
     defs, deem = split(rd.covering(section), own)
-    found = uses(text, set(defs) | set(deem))
+    found = uses(text, set(defs) | set(deem), where=spans)
     if not found:
         return {"count": 0, "terms": [], "scope_note": SCOPE_NOTE}
 
@@ -932,9 +1000,14 @@ def governing(conn, alias: str, section: str, text: str, as_of_date: str | None 
 
     found.sort(key=lambda f: (rank(f[0]), -f[1], f[0]))
     terms, have = [], set()
-    for key, n in found:
+    for key, n, hyph in found:
         e = entry(key, defs.get(key, []), deem.get(key, []), with_text and len(terms) < MAX_TERMS)
         e["uses_in_section"] = n
+        if hyph:
+            # found as a modifier: say so, and how many of the uses were
+            e["hyphenated_uses"] = hyph
+            if hyph == n:
+                e["matched_form"] = "hyphenated"
         terms.append(e)
         have.add(key)
 
@@ -942,7 +1015,7 @@ def governing(conn, alias: str, section: str, text: str, as_of_date: str | None 
     # DEFINING section's context (its own sibling definitions included)
     nested, omitted = [], []
     if with_text:
-        for key, _n in found:
+        for key, _n, _h in found:
             rows = defs.get(key)
             if not rows:
                 continue
@@ -956,7 +1029,7 @@ def governing(conn, alias: str, section: str, text: str, as_of_date: str | None 
             wide = {k for k, v in ddefs.items() if v and (
                 _RANK[v[0]["kind"]] >= _RANK["code"] or condition(v[0]["text"]))}
             ddefs = {k: v for k, v in ddefs.items() if v and k not in wide}
-            for k2, _c in uses(r["text"], set(ddefs) - have - {key}, wide,
+            for k2, _c, _h in uses(r["text"], set(ddefs) - have - {key}, wide,
                                start=_after_head(r["text"]), names=False):
                 have.add(k2)
                 if len(nested) >= MAX_NESTED or len(terms) + len(nested) >= MAX_TERMS:
@@ -974,6 +1047,8 @@ def governing(conn, alias: str, section: str, text: str, as_of_date: str | None 
         out["condition_note"] = CONDITION_NOTE
     if any("deemed" in t for t in terms):
         out["deemed_note"] = DEEMED_NOTE
+    if any("hyphenated_uses" in t for t in terms):
+        out["hyphen_note"] = HYPHEN_NOTE
     if nested or omitted:
         out["nested_note"] = NESTED_NOTE
     if omitted:

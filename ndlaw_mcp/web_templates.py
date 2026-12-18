@@ -64,6 +64,16 @@ _STYLE = """
   .date-note p { margin: .3em 0; }
   .date-note-label { display: block; font-size: .85em; font-weight: 600; color: #666;
                      text-transform: uppercase; letter-spacing: .06em; }
+  /* defined terms under an N.D.C.C. section: one collapsed entry a term */
+  .defterms { margin: .4rem 0 .6rem; }
+  body { --du-bg: #ffe9a8; --du-line: #b07a00; }
+  details.defterm { border-bottom: 1px solid #ddd; padding: .3em 0; }
+  details.defterm > summary { cursor: pointer; font-size: .95em; }
+  .defterm-body { margin: .3em 0 .5em 1.2em; font-size: .93em; }
+  .defterm-body blockquote { margin: .35em 0; padding: .1em .9em; border-left: 3px solid #999; }
+  .defterm-body p { margin: .35em 0; }
+  details.defterm-notes { color: #555; font: .82em/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  details.defterm-notes > summary { cursor: pointer; }
   .counts { margin: 1rem 0; padding: .5em .9em; background: #f4f4f2;
             border-radius: 4px; font-size: .95em; }
   .body p { margin: .65em 0; }
@@ -117,6 +127,10 @@ _STYLE = """
     .counts { background: #23262d; }
     .date-note { border-color: #3a3e47; border-left-color: #777; color: #a8a8a4; }
     .date-note-label { color: #999; }
+    body { --du-bg: #5a4500; --du-line: #e0b040; }
+    details.defterm { border-color: #3a3e47; }
+    details.defterm-notes { color: #a8a8a4; }
+    .defterm-body blockquote { border-color: #666; }
     .posted { background: #1e2228; border-top-color: #777; border-left-color: #7fb3d5; }
     .posted-badge { color: #7fb3d5; border-color: #7fb3d5; }
     .posted-status, .posted-catchline { color: #aaa; }
@@ -772,7 +786,7 @@ def _extract_table_blocks(text: str):
     return "\n".join(out), blocks
 
 
-def render_body(text: str, tables: dict | None = None) -> str:
+def render_body(text: str, tables: dict | None = None, cite_rows=None) -> str:
     """Escape-then-transform ``text_content`` into fidelity-first HTML.
 
     ``tables`` maps a ``[Table N]`` index to its tables.db row (``layout`` and
@@ -885,6 +899,7 @@ def render_body(text: str, tables: dict | None = None) -> str:
 
     seen_para: set[str] = set()
     seen_star: set[str] = set()
+    star_bands = proofread.star_bands(cite_rows)   # JT 2026-12-15: out of band = the court's text
     seen_star2: set[str] = set()
     seen_ref: set[tuple[int, str]] = set()
     seen_fn: set[tuple[int, str]] = set()
@@ -980,6 +995,10 @@ def render_body(text: str, tables: dict | None = None) -> str:
 
         def star_sub(m: re.Match) -> str:
             n = m.group(1)
+            if not proofread.in_star_band(int(n), star_bands):
+                # the court's own bracketed number (2023 ND 23's `[*9919]`),
+                # not a page of this opinion: plain text, no anchor
+                return m.group(0)
             if n in seen_star:
                 return f'<span class="star">[*{n}]</span>'
             seen_star.add(n)
@@ -988,6 +1007,8 @@ def render_body(text: str, tables: dict | None = None) -> str:
         def star2_sub(m: re.Match) -> str:
             # stored and displayed bracketed (JT 2026-08-04)
             n = m.group(1)
+            if not proofread.in_star_band(int(n), star_bands):
+                return m.group(0)
             if n in seen_star2:
                 return f'<span class="star">[**{n}]</span>'
             seen_star2.add(n)
@@ -1832,10 +1853,85 @@ def render_posted_blocks(blocks: list[dict], render) -> str:
     return "".join(out)
 
 
+# --- N.D.A.C. display unwrap (JT 2026-12-11) --------------------------------
+# admincode.db stores most sections as the chapter PDF's printed lines, one
+# per "\n" (the storage reflow is the parked § 1.5 arc, blocked on a witness
+# rule). Rendering each line as its own <p> breaks every sentence at the
+# margin, so the page joins soft wraps for DISPLAY ONLY; the stored text and
+# the MCP output are untouched. A wrong join costs a reader little; a wrong
+# storage edit would cost the corpus, which is why this lives here.
+#
+# A line starts its own paragraph when it opens with a subdivision label or
+# a footer note, or follows a line ending in a colon. Otherwise it joins the
+# line before when that line nearly fills the section's measure (the longest
+# line), or when that line reaches half the measure, does not end a sentence,
+# and this one opens in lowercase. Letterless rows and all-caps headings
+# never join.
+_ADMIN_LABEL = re.compile(
+    r"^(?:\d+(?:\.\d+)*\.\s|(?!(?:ch|no)\.)[a-z]{1,2}\.\s|[A-Z]\.\s|\(\d+\)|\([a-z]{1,4}\)"
+    r"|\([A-Z]{1,3}\)|[•\-–—*]\s|§|History:|General Authority:"
+    r"|Law Implemented:|Statutory Authority:|Note:|NOTE:|Repealed\b)")
+_ADMIN_FILL = 0.8          # share of the measure a wrapped line reaches
+_ADMIN_MIN_MEASURE = 50    # below this the section is a table or a list
+_ADMIN_LOWER_MIN = 0.5     # shortest line a lowercase continuation may join
+_ADMIN_MAX_LINE = 125      # no printed N.D.A.C. line is longer (2026-12-11
+                           # census: 12 of 14,033 sections reach 120); a
+                           # longer line is a stored paragraph and never joins
+
+
+def _admin_joinable(prev: str, nxt: str, measure: int) -> bool:
+    p, n = prev.strip(), nxt.strip()
+    if not p or not n:
+        return False
+    if _ADMIN_LABEL.match(n) or p.endswith(":") or len(p) > _ADMIN_MAX_LINE:
+        return False
+    if _PIPE_ROW.match(p) or _PIPE_ROW.match(n) \
+            or prev.startswith(">") or nxt.startswith(">") \
+            or _HEADING.match(prev) or _HEADING.match(nxt):
+        return False
+    filled = measure >= _ADMIN_MIN_MEASURE and len(p) >= _ADMIN_FILL * measure
+    if filled and p.endswith(",") and re.match(r"\d", n):
+        return True                 # a wrapped list of section numbers
+    for s in (p, n):
+        if not re.search(r"[A-Za-z]", s):
+            return False            # numbers-only rows, rules, pure blanks
+        if not re.search(r"[a-z]", s) and len(re.findall(r"[A-Z]", s)) > 1:
+            return False            # an all-caps heading
+    if filled:
+        return True
+    # a lowercase continuation catches the wrap an indent or a long next
+    # word kept short of the fill line; a line under half the measure is an
+    # address, a signature block or a narrow table cell, and stays put
+    return (n[:1].islower() and len(p) >= _ADMIN_LOWER_MIN * measure
+            and not re.search(r"[.;!?]['\")\]]?$", p))
+
+
+def unwrap_admin_lines(text: str) -> str:
+    """Join an N.D.A.C. section's soft-wrapped PDF lines into paragraphs
+    (one per ``\\n``) for display. Every character of every line is kept;
+    only line breaks become spaces. A stored line longer than any printed
+    line is already a paragraph: it sets no measure and joins nothing."""
+    lines = text.split("\n")
+    if len(lines) < 2:
+        return text
+    measure = max((len(ln.strip()) for ln in lines
+                   if len(ln.strip()) <= _ADMIN_MAX_LINE), default=0)
+    out = [lines[0]]
+    for prev, ln in zip(lines, lines[1:]):
+        # the fill test reads the previous PRINTED line, not the paragraph
+        # built so far
+        if _admin_joinable(prev, ln, measure):
+            out[-1] = out[-1].rstrip() + " " + ln.strip()
+        else:
+            out.append(ln)
+    return "\n".join(out)
+
+
 def render_provision_body(text: str, *, anchors: bool = False,
                           set_slug: str | None = None,
                           resolve_ref: Callable[[str], str | None] | None = None,
-                          self_url: str | None = None) -> str:
+                          self_url: str | None = None,
+                          unwrap: bool = False) -> str:
     """Provision text -> HTML. The rules corpus stores markdown-lite:
     ``**bold**`` subdivision labels and ``> ``/``> > `` indent levels
     (N.D.C.C./N.D.A.C. text is plain and passes through unchanged).
@@ -1846,7 +1942,12 @@ def render_provision_body(text: str, *, anchors: bool = False,
     Rule X(e)(1) — and makes the printed label a self-link, so
     ``/ndrcivp56#e-1`` scrolls to the subsection. Ids come from
     ``rule_subsections.anchor_map``, which anchors nothing unless the
-    whole version parses clean (a wrong anchor is worse than none)."""
+    whole version parses clean (a wrong anchor is worse than none).
+
+    ``unwrap=True`` (N.D.A.C. only) first joins the stored PDF lines'
+    soft wraps; see ``unwrap_admin_lines``."""
+    if unwrap:
+        text = unwrap_admin_lines(text)
     amap = rule_subsections.anchor_map(text) if anchors else {}
     out = []
     lines = text.split("\n")
