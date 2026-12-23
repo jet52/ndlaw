@@ -653,6 +653,9 @@ HYPHEN_NOTE = ("`hyphenated_uses` counts the uses of a term printed with a hyphe
                "(\"good-faith attempt\" for the defined term \"good faith\"); `matched_form` "
                "\"hyphenated\" means every use in the section is of that kind. The term is then a "
                "modifier, and whether the definition governs it is for the reader.")
+READ_FIRST_NOTE = ("Read these definitions before giving a term its ordinary meaning "
+                   "(N.D.C.C. § 1-02-02: \"any words explained in this code are to be "
+                   "understood as thus explained\").")
 SCOPE_NOTE = ("Only definitions whose own stated reach covers this section are listed (its "
               "section, chapter, title, or the whole code). A definition in another chapter may "
               "still carry over under N.D.C.C. § 1-01-09 unless a contrary intention plainly "
@@ -1041,6 +1044,8 @@ def governing(conn, alias: str, section: str, text: str, as_of_date: str | None 
     terms += nested
 
     out = {"count": len(terms), "terms": terms, "scope_note": SCOPE_NOTE}
+    if terms:
+        out["read_first_note"] = READ_FIRST_NOTE
     if any("qualifier" in t for t in terms):
         out["context_note"] = CONTEXT_NOTE
     if any("condition" in t for t in terms):

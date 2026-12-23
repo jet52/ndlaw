@@ -7,7 +7,7 @@ Appeals decisions). Coverage is complete since statehood (November 2,
 FTS5 full-text search and served via
 [FastMCP](https://github.com/jlowin/fastmcp).
 
-The opinions corpus currently contains **<!-- COUNT:opinions -->20,177<!-- /COUNT --> opinions** with **<!-- COUNT:citelinks -->127,826<!-- /COUNT --> citation links** between them, with per-release corrections summarized in the
+The opinions corpus currently contains **<!-- COUNT:opinions -->20,189<!-- /COUNT --> opinions** with **<!-- COUNT:citelinks -->128,001<!-- /COUNT --> citation links** between them, with per-release corrections summarized in the
 release notes. Where the court's own print contains an
 apparent typo, the text is preserved verbatim; where that typo is in a
 citation, the citation graph still resolves it to the case the court meant.
@@ -63,7 +63,7 @@ To install it, jump to [Quick start](#quick-start) below.
 | `case_summary`        | One-call bench-memo front matter: cites, panel, voting, disposition, ¶ count, syllabus points |
 | `get_subsequent_history` | Related opinions sharing the docket (rehearings, supplemental, companions)   |
 | `authoring_justice_on_issue` | A justice's authored opinions matching an issue (predictive bench-memo signal) |
-| `search_boolean`      | Boolean/proximity search (`&` `\|` `%` `/N` `/s` `/p` `!`), translated to FTS5 |
+| `search_boolean`      | Boolean/proximity search (`&` `\|` `%` `/N` `/s` `/p` `!`), translated to FTS5; connectors bind in Westlaw's order (tightest first: `\|`, `/N`, `/s`, `/p`, `&`, `%`), and words side by side are ANDed |
 | `search_faceted`      | Filter by date, author, case type, disposition, dissent/concurrence, unanimity (+ optional full text) |
 | `find_opinions_construing` | Every opinion citing an N.D.C.C. section or court rule, with the official source link |
 | `more_like_this`      | Doctrinally similar opinions (hybrid co-citation + keyword ranking)             |
@@ -79,7 +79,7 @@ point-in-time *versioned-provision* schema, so `lookup_authority` accepts an
 
 | Database | Corpus | Contents (approx.) |
 |----------|--------|--------------------|
-| `opinions.db`     | ND Supreme Court opinions (+ some Court of Appeals) | <!-- COUNT:opinions -->20,177<!-- /COUNT --> opinions, <!-- COUNT:citelinks -->127,826<!-- /COUNT --> citation links, 1889–present |
+| `opinions.db`     | ND Supreme Court opinions (+ some Court of Appeals) | <!-- COUNT:opinions -->20,189<!-- /COUNT --> opinions, <!-- COUNT:citelinks -->128,001<!-- /COUNT --> citation links, 1889–present |
 | `constitution.db` | ND Constitution | ~496 provisions / 774 dated versions, **point-in-time across the full 1889–present span**: a modern article/§ layer (1981–present, with the 1981/1986/1997 article reorganizations and post-1981 amendments reconstructed) + a historical layer in the original 1889 numbering (§§ 1–217 + Schedule + amendment articles, in force 1889–1980), plus the amendment chronology |
 | `statutes.db`     | N.D.C.C. (statutes) | ~32,800 Century Code sections, ~54,600 dated versions (point-in-time since the first capture, 1997–2004) |
 | `rules.db`        | ND court rules | ~650 rule provisions |
@@ -162,7 +162,7 @@ the corpus automatically. See `ndlaw_mcp/toollog.py` and
 ## What's in the database
 
 Counts below are as of 2026-08-21; the corpus total is
-**<!-- COUNT:opinions -->20,177<!-- /COUNT --> opinions** (of which 80 are
+**<!-- COUNT:opinions -->20,189<!-- /COUNT --> opinions** (of which 80 are
 North Dakota Court of Appeals decisions and the rest North Dakota Supreme
 Court) — rerun `sqlite3 opinions.db "SELECT COUNT(*) FROM opinions"` for
 the live total.

@@ -15,6 +15,8 @@ Type=oneshot
 # Optional server-local overrides (e.g. MAIL_TO=you@example.com). The leading
 # '-' makes the file optional, so the unit starts even if it's absent.
 EnvironmentFile=-/etc/ndlaw-update.env
-ExecStart=/srv/ndcourts/ndlaw-mcp/deploy/self-update.sh
+# The root-owned copy (deploy/install-root-scripts.sh), never the checkout, which
+# the service user can write.
+ExecStart=/usr/local/lib/ndlaw/self-update.sh
 # A redeploy can take a couple of minutes (465 MB download + reinstall + swap).
 TimeoutStartSec=900

@@ -88,31 +88,58 @@ def _over_limit(session: str | None, today: str) -> str | None:
     return None
 
 
+def _sl_served(d: dict) -> str:
+    """The session-law fields a report criticizes, joined in a fixed order."""
+    return "\n".join(str(d.get(k) or "") for k in
+                     ("citation", "bill", "title", "status", "approved_date", "filed_date",
+                      "effective_date", "act_sections"))
+
+
 def resolve(conn, citation: str) -> dict:
-    """What the server serves TODAY for ``citation``: a provision (any corpus)
-    or an opinion. ``{"resolved": bool, ...}`` — never raises."""
+    """What the server serves TODAY for ``citation``: the document
+    ``ndlaw_mcp.resolve`` finds, with the id and hash of the served text.
+    ``{"resolved": bool, ...}`` — never raises."""
     out: dict = {"resolved": False}
     try:
-        from . import corpus, research, server
-        spec = research.normalize_authority(citation)
-        ckind = server.KIND_TO_CORPUS.get(spec["kind"]) if spec else None
-        if ckind:
-            alias = server._attached_corpora(conn).get(ckind)
-            if alias:
-                row = corpus.lookup_provision_version(conn, alias, server._best_cite(conn, alias, spec, citation), None)
-                if row is not None:
-                    out.update(resolved=True, kind="provision", corpus=ckind, citation=row["citation"],
-                               version_id=row["id"], effective_start=row["effective_start"],
-                               text_sha16=_sha16(row["text_content"]), _text=row["text_content"])
-                    return out
-        row, how, _cands = server._resolve_opinion(conn, citation)
-        if row is not None:
-            cites = [r[0] for r in conn.execute(
-                "SELECT citation FROM citations WHERE opinion_id = ? "
-                "ORDER BY is_primary DESC, id", (row["id"],))]
-            out.update(resolved=True, kind="opinion", corpus="opinions", citation=cites[0] if cites else citation,
-                       opinion_id=row["id"], case_name=row["case_name"], date_filed=row["date_filed"],
-                       matched_by=how, text_sha16=_sha16(row["text_content"]), _text=row["text_content"])
+        from . import corpus, resolve as resolver
+        r = resolver.resolve(conn, citation, names=True)
+        if not r.found:
+            return out
+        d = {k: r.row[k] for k in r.row.keys()} if r.row is not None else {}
+        rec = {"resolved": True, "kind": r.kind, "corpus": r.corpus, "citation": r.citation}
+        served = None
+        if r.kind == "provision":
+            row = corpus.lookup_provision_version(
+                conn, resolver.attached_corpora(conn)[r.corpus], r.citation, None)
+            if row is None:
+                return out
+            served = row["text_content"]
+            rec.update(version_id=row["id"], effective_start=row["effective_start"])
+        elif r.kind == "chapter":
+            # a chapter has no text; the served record is its index entry
+            served = "\n".join(str(d.get(k) or "") for k in ("heading", "status", "repeal_note"))
+        elif r.kind == "instruction":
+            # One edition is held, so the row id is the served version. The served
+            # text is the instruction and its notes.
+            ed = conn.execute("SELECT value FROM ndji.ndji_meta WHERE key = 'edition'").fetchone()
+            served = "\n\n".join(t for t in (d["text"], d["notes"]) if t)
+            rec.update(version_id=d["id"], edition=ed[0] if ed else None, revision_year=d["revision_year"])
+        elif r.kind in ("ag_opinion", "jeac_opinion"):
+            served = d["text_content"]
+            rec.update(version_id=d["id"], date_filed=d["date_issued"])
+        elif r.kind == "session_law":
+            # The act's index entry (title, dates, sections touched), not its text;
+            # the hash covers those fields so a later reader sees a change.
+            served = _sl_served(d)
+            rec.update(version_id=d["id"], effective_start=d.get("effective_date"))
+        elif r.kind == "earlier_code":
+            served = d.get("catchline")
+            rec.update(version_id=d.get("id"))
+        else:
+            served = d["text_content"]
+            rec.update(opinion_id=d["id"], case_name=d["case_name"], date_filed=d["date_filed"],
+                       matched_by=r.matched_by)
+        out.update(rec, text_sha16=_sha16(served), _text=served)
     except Exception as exc:  # noqa: BLE001 — a report must never fail on resolution
         out["resolve_error"] = type(exc).__name__
     return out
@@ -120,7 +147,7 @@ def resolve(conn, citation: str) -> dict:
 
 def submit(conn, citation: str, issue: str, text_as_served: str | None = None,
            text_expected: str | None = None, source_url: str | None = None,
-           client: tuple[str | None, str | None, str | None] = (None, None, None),
+           client: tuple[str | None, ...] = (None, None, None, None),
            path: Path | None = None, now: datetime | None = None) -> dict:
     """Validate, resolve, append one line, return the receipt."""
     citation_c = _cap(citation, "citation")
@@ -131,7 +158,7 @@ def submit(conn, citation: str, issue: str, text_as_served: str | None = None,
         return {"received": False, "error": "issue is required: say in a sentence what looks wrong and where."}
     now = now or datetime.now(timezone.utc)
     today = now.strftime("%Y-%m-%d")
-    session, ip, ua = client
+    session, ip, ua = client[0], client[1], client[2]
     limit = _over_limit(session, today)
     if limit:
         return {"received": False, "error": limit}

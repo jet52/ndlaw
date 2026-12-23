@@ -10,13 +10,24 @@ import sys
 from pathlib import Path
 
 from fastmcp import FastMCP
+from mcp.types import ToolAnnotations
+
+_READ_ONLY_TOOL = ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False)
+_WRITE_REPORT_TOOL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False)
 
 from . import (ag_corpus, corpus, corpus_reports, current_since, draftcheck, figures_corpus, jeac_corpus,
                tables_corpus, memo, notes, posted_text, proofread, research, rule_notes, sl_corpus, hist_corpus,
                ndji_corpus)
 from . import defined_terms as defterms
 from . import provision_crosswalk as xwalk
-from . import cite_alias
+from . import cite_alias, citeshape
+from . import resolve as resolver
+from .resolve import (KIND_TO_CORPUS, attached_corpora as _attached_corpora, best_cite as _best_cite,
+                      name_from as _name_hint, pick_by_name as _pick_by_name,
+                      rows_for_citation as _rows_for_citation,
+                      strip_rule_pinpoint as _strip_rule_pinpoint)
+from . import toolargs
+from fastmcp.exceptions import ToolError
 from .db import DEFAULT_DB_PATH, get_connection
 
 # Public deployments (ndlaw.org) set NDLAW_RATE_NOTE=1 so connected LLM
@@ -104,6 +115,12 @@ install_tool_log(mcp)
 DB_PATH = DEFAULT_DB_PATH
 
 
+def tool(**kwargs):
+    """``mcp.tool`` with the shared argument guard (toolargs.py) under it."""
+    register = mcp.tool(**kwargs)
+    return lambda fn: register(toolargs.guard(fn))
+
+
 def _fts(query: str) -> str:
     """User search text -> an FTS5 MATCH expression that parses.
 
@@ -136,28 +153,6 @@ _PINPOINT_RE = re.compile(r"\(\s*[0-9a-zA-Z]{1,4}\s*\)|§|\bsubsec|\bsubdiv", re
 # whole rule resolves: a "§ …"/"subsec."/"subdiv." clause, or a parenthesized
 # "(c)" group, at the end of the string. Rule-only — N.D.C.C./const use "§" for
 # the section identifier itself, so this must never run against those corpora.
-_RULE_PINPOINT_TAIL_RE = re.compile(
-    r"\s*(?:,\s*)?(?:(?:§|subsec\.?|subdiv\.?|subdivision)\s*[\w.()\-]*|\([0-9a-zA-Z]{1,4}\))\s*$",
-    re.I,
-)
-
-
-def _strip_rule_pinpoint(citation: str) -> str:
-    """Drop a trailing subsection pinpoint from a court-rule citation.
-
-    "N.D. Sup. Ct. Admin. R. 22, § 3(c)" -> "N.D. Sup. Ct. Admin. R. 22";
-    "N.D. Code Jud. Conduct canon 1, § 3(c)" -> "...canon 1" (the parser's
-    prefix+number canonical would drop the "canon" word, so stripping the
-    pinpoint off the *raw* cite and resolving that is what makes pinpoints work
-    for every rule set, not just the clean "prefix number" ones)."""
-    prev = None
-    out = citation
-    while out != prev:
-        prev = out
-        out = _RULE_PINPOINT_TAIL_RE.sub("", out).rstrip()
-    return out
-
-
 def _chapter_answer(conn, alias: str, ckind: str, spec: dict, citation: str,
                     as_of_date: str | None) -> dict | None:
     """``lookup_authority``'s answer for a CHAPTER citation, or None when the
@@ -227,47 +222,6 @@ def _chapter_answer(conn, alias: str, ckind: str, spec: dict, citation: str,
     return result
 
 
-def _best_cite(conn, alias: str, spec: dict, citation: str) -> str:
-    """The citation string to resolve a provision by: raw first, then fallbacks.
-
-    Try the caller's raw citation first — ``corpus.resolve_cite_key`` matches it
-    space-insensitively, which already handles the common forms and, crucially,
-    any provision whose *stored* citation has idiosyncratic formatting (a 4th
-    admin segment like ``10-01-01-01``, a stray space, …) that a regex-rebuilt
-    canonical can't reproduce. On a miss, for court rules drop a trailing
-    subsection pinpoint and retry (rules are stored whole-rule). Finally fall
-    back to the parser's ``exact`` canonical, which rescues alias/word-order
-    variants the raw form can't match ("AR 22", "Rule 56 NDRCivP"). Preferring
-    canonical first would regress the raw/idiosyncratic class; raw first costs
-    at most a couple of extra indexed lookups.
-    """
-    if corpus.resolve_cite_key(conn, alias, citation):
-        return citation
-    if spec.get("kind") == "court_rule":
-        stripped = _strip_rule_pinpoint(citation)
-        if stripped != citation and corpus.resolve_cite_key(conn, alias, stripped):
-            return stripped
-        # A Code of Judicial Conduct RULE ('… 2.11') is stored inside its
-        # Canon; resolve to the Canon (lookup_authority then serves the
-        # rule's own block — see corpus.jud_conduct_rule_slice).
-        jr = corpus.jud_conduct_rule(stripped)
-        if jr and corpus.resolve_cite_key(conn, alias, jr[0]):
-            return jr[0]
-    exact = spec.get("exact")
-    if exact and corpus.resolve_cite_key(conn, alias, exact):
-        return exact
-    return citation
-
-
-# Map a normalize_authority() kind to a versioned-law corpus name (corpus.CORPORA).
-KIND_TO_CORPUS = {
-    "constitution": "const",
-    "court_rule": "rule",
-    "statute": "ndcc",
-    "admin": "admin",
-}
-
-
 def _conn_with_corpora() -> sqlite3.Connection:
     """Opinions connection with every available primary-law corpus ATTACHed.
 
@@ -312,16 +266,6 @@ def _conn_with_corpora() -> sqlite3.Connection:
 def _ag_attached(conn: sqlite3.Connection) -> bool:
     """True if the ND Attorney General opinions corpus is attached to ``conn``."""
     return "ag" in {r["name"] for r in conn.execute("PRAGMA database_list")}
-
-
-def _attached_corpora(conn: sqlite3.Connection) -> dict[str, str]:
-    """Return {corpus_name: alias} for corpora currently attached to ``conn``."""
-    present = {r["name"] for r in conn.execute("PRAGMA database_list")}
-    return {
-        name: meta["alias"]
-        for name, meta in corpus.CORPORA.items()
-        if meta["alias"] in present
-    }
 
 
 def _add_modified(payload, row):
@@ -391,6 +335,96 @@ def _opinion_summary(row) -> dict:
     return result
 
 
+DEFAULT_MAX_RESPONSE_BYTES = 45_000
+
+
+def _response_bytes(obj) -> int:
+    return len(json.dumps(obj, default=str, ensure_ascii=False).encode("utf-8"))
+
+
+def _cap_response(
+    payload,
+    max_bytes: int = DEFAULT_MAX_RESPONSE_BYTES,
+    *,
+    list_key: str | None = None,
+    guidance: str = "Narrow filters, lower limit, or paginate with offset.",
+):
+    """Gracefully cap oversized single-tool payloads without crashing callers.
+
+    Not applied to get_opinion_text (which enforces its own 50k char contract
+    for ndlaw_export.py).
+    """
+    if _response_bytes(payload) <= max_bytes:
+        return payload
+
+    if isinstance(payload, list):
+        # Every element stays a result: trim from the end, then mark the last
+        # kept result (rather than appending a note object of another shape
+        # that a caller iterating the hits would trip over).
+        trimmed = [dict(x) if isinstance(x, dict) else x for x in payload]
+        omitted = 0
+        note = f"Response capped at {max_bytes} bytes. {guidance}"
+        while len(trimmed) > 1:
+            last = trimmed[-1]
+            if isinstance(last, dict):
+                marked = {**last, "truncated": True, "results_omitted": omitted,
+                          "truncation_note": note}
+                if _response_bytes([*trimmed[:-1], marked]) <= max_bytes:
+                    return [*trimmed[:-1], marked]
+            trimmed.pop()
+            omitted += 1
+        if trimmed and isinstance(trimmed[0], dict):
+            return [{**trimmed[0], "truncated": True, "results_omitted": omitted,
+                     "truncation_note": note}]
+        return trimmed
+
+    if isinstance(payload, dict):
+        out = dict(payload)
+        out["truncated"] = True
+        out["truncation_note"] = f"Response capped at {max_bytes} bytes. {guidance}"
+        candidate_keys = [list_key] if list_key else ["entries", "results", "amendments", "captured_versions"]
+        for key in candidate_keys:
+            if key and isinstance(out.get(key), list):
+                items = list(out[key])
+                omitted = 0
+                while items and _response_bytes(out) > max_bytes:
+                    items.pop()
+                    omitted += 1
+                    out[key] = items
+                    out[f"{key}_omitted"] = omitted
+                    if "returned" in out and key == "entries":
+                        out["returned"] = len(items)
+                        if isinstance(out.get("offset"), int):
+                            out["next_offset"] = out["offset"] + len(items)
+                    if "count" in out and key == "results":
+                        out["count"] = len(items)
+                if _response_bytes(out) <= max_bytes:
+                    return out
+        return out
+
+    return payload
+
+
+def _compact_opinion_hit(row, citations: list[str], snippet: str) -> dict:
+    """Compact search hit for search_opinions(compact=True)."""
+    if snippet and len(snippet) > 220:
+        snippet = snippet[:217].rstrip() + "..."
+    hit = {
+        "case_name": row["case_name"],
+        "date_filed": row["date_filed"],
+        "author": row["author"],
+        "citations": citations,
+        "snippet": snippet,
+    }
+    try:
+        disp = row["disposition"]
+        if disp:
+            hit["disposition"] = disp
+    except (IndexError, KeyError):
+        pass
+    return hit
+
+
 def _get_citations(conn, opinion_id: int) -> list[str]:
     rows = conn.execute(
         "SELECT citation FROM citations WHERE opinion_id = ? ORDER BY is_primary DESC",
@@ -422,37 +456,10 @@ def _resolve_opinion(conn, query: str, name_hint: str | None = None):
     the case name in the query (or ``name_hint``) picks the opinion when it
     names exactly one of them; otherwise every sharer comes back as a
     candidate rather than an arbitrary one."""
-    cite = proofread.extract_cite(query)
-    if cite:
-        rows = _rows_for_citation(conn, cite)
-        if len(rows) == 1:
-            return rows[0], "citation", []
-        if rows:
-            pick = _pick_by_name(rows, name_hint or _name_hint(query, cite))
-            if pick is not None:
-                return pick, "citation", []
-            return None, None, [_name_candidate(conn, r) for r in rows[:10]]
-
-    name = query.strip()
-    exact = conn.execute(
-        "SELECT * FROM opinions WHERE lower(case_name) = lower(?) ORDER BY date_filed",
-        (name,),
-    ).fetchall()
-    if len(exact) == 1:
-        return exact[0], "case_name", []
-    if len(exact) > 1:
-        return None, None, [_name_candidate(conn, r) for r in exact[:10]]
-
-    like = conn.execute(
-        "SELECT * FROM opinions WHERE case_name LIKE ? ORDER BY date_filed LIMIT 11",
-        (f"%{name}%",),
-    ).fetchall()
-    if len(like) == 1:
-        return like[0], "case_name", []
-    if len(like) > 1:
-        return None, None, [_name_candidate(conn, r) for r in like[:10]]
-
-    return None, None, []
+    r = resolver.resolve_opinion(conn, query, names=True, name_hint=name_hint)
+    if r.found:
+        return r.row, r.matched_by, []
+    return None, None, [_name_candidate(conn, c) for c in r.candidates[:10]]
 
 
 SHARED_CITE_NOTE = ("This reporter citation belongs to more than one opinion (West prints short "
@@ -461,53 +468,12 @@ SHARED_CITE_NOTE = ("This reporter citation belongs to more than one opinion (We
                     "citation to choose one.")
 
 
-def _rows_for_citation(conn, cite: str) -> list:
-    """Every opinion holding ``cite``, oldest first. A citation no opinion holds
-    is tried as an alias (``cite_alias``: a parallel the official print gives
-    one page off), which finds the opinion without being one of its cites."""
-    rows = conn.execute(
-        """SELECT o.* FROM opinions o
-           JOIN citations c ON c.opinion_id = o.id
-           WHERE c.citation = ? ORDER BY o.date_filed, o.id""",
-        (cite,),
-    ).fetchall()
-    if rows:
-        return rows
-    ids = [a["opinion_id"] for a in cite_alias.aliases(conn, cite)]
-    if not ids:
-        return rows
-    return conn.execute(
-        f"SELECT * FROM opinions WHERE id IN ({','.join('?' * len(ids))}) ORDER BY date_filed, id",
-        ids).fetchall()
-
-
 def _alias_note(conn, query: str, opinion_id: int) -> dict | None:
     """The alias record when ``query`` (a citation, or text embedding one)
     reached ``opinion_id`` through ``citation_aliases``."""
     q = query.strip()
     return (cite_alias.note_for(conn, q, opinion_id)
             or cite_alias.note_for(conn, proofread.extract_cite(q), opinion_id))
-
-
-def _name_hint(query: str, cite: str) -> str:
-    """The caption text left in ``query`` once the citation, pinpoints and
-    court/year parentheticals are removed."""
-    rest = query.replace(cite, " ")
-    rest = re.sub(r"\([^)]*\)", " ", rest)
-    rest = re.sub(r"[\d¶§,;]+", " ", rest)
-    return re.sub(r"\s+", " ", rest).strip(" .")
-
-
-def _pick_by_name(rows: list, hint: str | None):
-    """The one row whose case name the hint names best, or None when the hint
-    is empty or does not single one out."""
-    if not hint:
-        return None
-    from .name_match import match_score
-    scored = sorted(((match_score(hint, r["case_name"]), i) for i, r in enumerate(rows)), reverse=True)
-    if scored[0][0] >= 1 and scored[0][0] > scored[1][0]:
-        return rows[scored[0][1]]
-    return None
 
 
 _PAGE_PIN = re.compile(r"\s*,\s*(?:at\s+)?(\d{1,4})\b")
@@ -563,22 +529,14 @@ def _opinion_for_citation(conn, citation: str):
     ('Green v. Gustafson, 482 N.W.2d 842'). A citation shared by several
     opinions is settled by the case name given with it, else reported as
     ambiguous with the candidates."""
-    raw = citation.strip()
-    rows, cite = _rows_for_citation(conn, raw), raw
-    if not rows:
-        found = proofread.extract_cite(raw)
-        if found and found != raw:
-            rows, cite = _rows_for_citation(conn, found), found
-    if not rows:
+    r = resolver.resolve_opinion(conn, citation)
+    if r.found:
+        return r.row, None
+    if r.status != resolver.AMBIGUOUS:
         return None, {"error": f"No opinion found for citation: {citation}"}
-    if len(rows) == 1:
-        return rows[0], None
-    pick = _pick_by_name(rows, _name_hint(raw, cite))
-    if pick is not None:
-        return pick, None
-    return None, {"error": f"Ambiguous: {len(rows)} opinions share the citation {cite}.",
+    return None, {"error": f"Ambiguous: {len(r.candidates)} opinions share the citation {r.spec['cite']}.",
                   "note": SHARED_CITE_NOTE,
-                  "candidates": [_name_candidate(conn, r) for r in rows[:10]]}
+                  "candidates": [_name_candidate(conn, c) for c in r.candidates[:10]]}
 
 
 def _name_candidate(conn, row) -> dict:
@@ -619,7 +577,7 @@ def _cite_payload(conn, row) -> dict:
     return payload
 
 
-@mcp.tool()
+@tool(description="Look up an ND court opinion by citation (neutral, N.W./N.W.2d/N.W.3d, or N.D. Reports). Returns metadata, parallel cites, and optional text (max 50,000 chars).", annotations=_READ_ONLY_TOOL)
 def lookup_opinion(citation: str, include_text: bool = False, text_limit: int = 5000) -> dict:
     """Look up an opinion by any citation (neutral cite, N.W.2d, N.W., etc.).
 
@@ -630,8 +588,9 @@ def lookup_opinion(citation: str, include_text: bool = False, text_limit: int = 
     Args:
         citation: A legal citation like "2024 ND 156", "585 N.W.2d 129", etc.
         include_text: Include opinion text in the response (default False).
-        text_limit: Max characters of text to include (default 5000). Use get_opinion_text for full text.
+        text_limit: Max characters of text to include (default 5000, max 50000). Use get_opinion_text for full text.
     """
+    text_limit = min(max(text_limit, 1), 50000)
     conn = get_connection(DB_PATH, read_only=True)
     try:
         row, err = _opinion_for_citation(conn, citation)
@@ -660,19 +619,30 @@ def lookup_opinion(citation: str, include_text: bool = False, text_limit: int = 
         conn.close()
 
 
-@mcp.tool()
-def get_opinion_text(citation: str, offset: int = 0, limit: int = 10000) -> dict:
-    """Read opinion text in chunks.
+@tool(description="Read opinion text by offset/limit chunks (max 50,000 chars), by paragraph range (paragraphs='17-23'), or by pre-1997 star-page range (star_pages='240-245').", annotations=_READ_ONLY_TOOL)
+def get_opinion_text(
+    citation: str,
+    offset: int = 0,
+    limit: int = 10000,
+    paragraphs: str | None = None,
+    star_pages: str | None = None,
+) -> dict:
+    """Read opinion text in chunks, or by paragraph/star-page range.
 
-    Use this to read long opinions in manageable pieces. Start with offset=0
-    and advance by the limit to paginate through the text.
+    Use offset/limit to paginate through the full opinion, or pass
+    paragraphs (e.g. "17-23", "17", "¶17-¶23") or star_pages (e.g. "240-245")
+    to read a targeted slice.
 
     Args:
         citation: A legal citation like "2024 ND 156".
         offset: Character offset to start reading from (default 0).
         limit: Maximum characters to return (default 10000, max 50000).
+        paragraphs: Optional inclusive paragraph range (e.g. "17-23" or "17").
+        star_pages: Optional inclusive star-page range for pre-1997 opinions (e.g. "240-245").
     """
-    limit = min(limit, 50000)
+    if paragraphs is not None and star_pages is not None:
+        return {"error": "Provide at most one of paragraphs or star_pages."}
+    limit = min(max(limit, 1), 50000)
     conn = get_connection(DB_PATH, read_only=True)
     try:
         row, err = _opinion_for_citation(conn, citation)
@@ -680,6 +650,49 @@ def get_opinion_text(citation: str, offset: int = 0, limit: int = 10000) -> dict
             return err
 
         text = row["text_content"]
+        if paragraphs is not None:
+            parsed = proofread.parse_range_spec(paragraphs, allow_para_symbol=True)
+            if parsed is None:
+                return {"error": f"Invalid paragraphs range: {paragraphs!r}. Expected e.g. '17-23' or '17'."}
+            sliced = proofread.extract_paragraph_range(text, parsed[0], parsed[1], cap=limit)
+            if "error" in sliced:
+                sliced["citation"] = citation
+                return sliced
+            chunk = sliced["text"]
+            return {
+                "citation": citation,
+                "total_length": len(text),
+                "offset": sliced["start_offset"],
+                "chunk_length": len(chunk),
+                "has_more": sliced["truncated"],
+                "truncated": sliced["truncated"],
+                "paragraphs": paragraphs,
+                "paragraphs_returned": sliced["paragraphs_returned"],
+                "text": chunk,
+            }
+
+        if star_pages is not None:
+            parsed = proofread.parse_range_spec(star_pages, allow_star=True)
+            if parsed is None:
+                return {"error": f"Invalid star_pages range: {star_pages!r}. Expected e.g. '240-245' or '240'."}
+            sliced = proofread.extract_star_page_range(text, parsed[0], parsed[1], cap=limit)
+            if "error" in sliced:
+                sliced["citation"] = citation
+                return sliced
+            chunk = sliced["text"]
+            return {
+                "citation": citation,
+                "total_length": len(text),
+                "offset": sliced["start_offset"],
+                "chunk_length": len(chunk),
+                "has_more": sliced["truncated"],
+                "truncated": sliced["truncated"],
+                "star_pages": star_pages,
+                "star_pages_returned": sliced["star_pages_returned"],
+                "series": sliced["series"],
+                "text": chunk,
+            }
+
         chunk = text[offset : offset + limit]
 
         return {
@@ -694,18 +707,16 @@ def get_opinion_text(citation: str, offset: int = 0, limit: int = 10000) -> dict
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Full-text FTS5 search across ND opinions ranked by relevance with snippets. Compact metadata by default (compact=False for full summaries).", annotations=_READ_ONLY_TOOL)
 def search_opinions(
     query: str,
     date_from: str | None = None,
     date_to: str | None = None,
     author: str | None = None,
     limit: int = 20,
+    compact: bool = True,
 ) -> list[dict]:
-    """Full-text search across all opinions.
-
-    Returns matching opinions ranked by relevance with snippets.
-    Use this to find opinions on a topic, legal issue, or factual pattern.
+    """Full-text search across all opinions, ranked by relevance with snippets.
 
     Args:
         query: Search terms (supports AND, OR, NOT, quoted phrases).
@@ -713,12 +724,14 @@ def search_opinions(
         date_to: Filter to opinions filed on or before this date (YYYY-MM-DD).
         author: Filter by authoring justice's last name.
         limit: Maximum results to return (default 20, max 50).
+        compact: If True (default), return concise metadata and shorter snippets; False returns full opinion summaries.
     """
     limit = min(limit, 50)
+    snippet_tokens = 20 if compact else 40
     conn = get_connection(DB_PATH, read_only=True)
     try:
-        sql = """
-            SELECT o.*, snippet(opinions_fts, 1, '>>>', '<<<', '...', 40) as snippet,
+        sql = f"""
+            SELECT o.*, snippet(opinions_fts, 1, '>>>', '<<<', '...', {snippet_tokens}) as snippet,
                    rank
             FROM opinions_fts
             JOIN opinions o ON o.id = opinions_fts.rowid
@@ -743,18 +756,22 @@ def search_opinions(
 
         results = []
         for row in rows:
-            result = _opinion_summary(row)
-            result["citations"] = _get_citations(conn, row["id"])
-            result["snippet"] = row["snippet"]
-            results.append(result)
+            cites = _get_citations(conn, row["id"])
+            if compact:
+                results.append(_compact_opinion_hit(row, cites, row["snippet"]))
+            else:
+                result = _opinion_summary(row)
+                result["citations"] = cites
+                result["snippet"] = row["snippet"]
+                results.append(result)
 
-        return results
+        return _cap_response(results)
     finally:
         conn.close()
 
 
 
-@mcp.tool()
+@tool(description="List ND court opinions filed within a YYYY-MM-DD date range, newest first, optionally filtered by authoring justice.", annotations=_READ_ONLY_TOOL)
 def list_opinions_by_date(
     date_from: str,
     date_to: str,
@@ -798,11 +815,13 @@ def list_opinions_by_date(
         conn.close()
 
 
-@mcp.tool()
-def get_database_stats() -> dict:
+@tool(description="Return ND opinion database counts, date range, and corpus freshness. Pass brief=True for a compact Step 0 liveness/freshness check.", annotations=_READ_ONLY_TOOL)
+def get_database_stats(brief: bool = False) -> dict:
     """Get summary statistics about the opinion database.
 
-    Returns counts, date range, and top authors.
+    Args:
+        brief: If True, return a compact liveness/freshness payload (version,
+            latest opinion date, core counts). Default False returns full stats.
     """
     conn = get_connection(DB_PATH, read_only=True)
     try:
@@ -813,6 +832,20 @@ def get_database_stats() -> dict:
         citations_count = conn.execute(
             "SELECT COUNT(*) as n FROM citations"
         ).fetchone()["n"]
+
+        if brief:
+            try:
+                srv_ver = importlib.metadata.version("ndlaw-mcp")
+            except Exception:
+                srv_ver = "unknown"
+            return {
+                "server_version": srv_ver,
+                "total_opinions": total,
+                "total_citations": citations_count,
+                "earliest_date": date_range["earliest"],
+                "latest_date": date_range["latest"],
+                "brief": True,
+            }
 
         top_authors = conn.execute(
             """SELECT author, COUNT(*) as n FROM opinions
@@ -989,7 +1022,24 @@ def _corpora_stats() -> dict:
     return out
 
 
-@mcp.tool()
+def _justice_surname(conn, name: str) -> str | None:
+    """The surname the voting records use for a justice named any usual way
+    ('Justice Tufte', 'Jerod Tufte', 'Tufte, J.'), or None when no record has it.
+    An unmatched name used to come back as a justice with zero cases."""
+    words = re.findall(r"[^\W\d_][\w'’\-]*", name)
+    words = [x for x in words if len(x) > 1
+             and x.lower() not in {"justice", "chief", "judge", "hon", "jr", "sr", "cj", "ii", "iii"}]
+    for cand in reversed(words):
+        row = conn.execute(
+            "SELECT j.value FROM opinions o, json_each(o.all_justices) j "
+            "WHERE o.all_justices LIKE ? AND lower(j.value) = lower(?) LIMIT 1",
+            (f"%{cand}%", cand)).fetchone()
+        if row:
+            return row[0]
+    return None
+
+
+@tool(description="Look up ND Supreme Court justice tenure, opinion counts, or who sat on a specific case or date range.", annotations=_READ_ONLY_TOOL)
 def justice_info(
     justice: str,
     citation: str | None = None,
@@ -1035,6 +1085,11 @@ def justice_info(
                 "justices": _json.loads(row["all_justices"]) if row["all_justices"] else None,
                 "voting_record": _json.loads(row["voting_record"]) if row["voting_record"] else None,
             }
+
+        justice = _justice_surname(conn, justice)
+        if justice is None:
+            return {"error": "No justice by that name is in the voting records. "
+                             "Give the last name, for example 'Tufte'."}
 
         # Aggregate stats
         sql = """SELECT voting_record, author, date_filed FROM opinions
@@ -1122,7 +1177,7 @@ def _tally_votes(rows, justice: str) -> dict:
     }
 
 
-@mcp.tool()
+@tool(description="Find ND opinions by case-type classification (e.g. criminal, civil, family, administrative) with optional date range.", annotations=_READ_ONLY_TOOL)
 def search_by_case_type(
     case_type: str,
     date_from: str | None = None,
@@ -1168,7 +1223,7 @@ def search_by_case_type(
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Find ND opinions that cite a given opinion, newest first (citation graph inbound links).", annotations=_READ_ONLY_TOOL)
 def get_citing_opinions(citation: str, limit: int = 20) -> list[dict]:
     """Find opinions that cite a given opinion.
 
@@ -1183,15 +1238,14 @@ def get_citing_opinions(citation: str, limit: int = 20) -> list[dict]:
     limit = min(limit, 100)
     conn = get_connection(DB_PATH, read_only=True)
     try:
-        # Find the cited opinion
-        row = conn.execute(
-            "SELECT opinion_id FROM citations WHERE citation = ?", (citation,)
-        ).fetchone()
-        if not row:
-            row = next(iter(cite_alias.aliases(conn, citation)), None)
-        if not row:
-            return {"error": f"No opinion found for citation: {citation}"}
-        cited_id = row["opinion_id"]
+        row, err = _opinion_for_citation(conn, citation)
+        if err:
+            # raised, not returned: this tool's schema is a list, and a client
+            # that checks the schema rejects an error dict
+            raise ToolError(err["error"] + "".join(
+                f" [{c['case_name']}: {', '.join(c['citations'])}]"
+                for c in err.get("candidates", ())))
+        cited_id = row["id"]
 
         # Get citing opinions via cited_by
         citing_rows = conn.execute(
@@ -1216,8 +1270,12 @@ def get_citing_opinions(citation: str, limit: int = 20) -> list[dict]:
         conn.close()
 
 
-@mcp.tool()
-def verify_citation(query: str, expected_case_name: str | None = None) -> dict:
+@tool(description="Verify an ND case citation or case name, returning canonical name, Redbook-ordered parallel cites, name-drift check, and writing attribution for pinpoint ¶.", annotations=_READ_ONLY_TOOL)
+def verify_citation(
+    query: str | None = None,
+    expected_case_name: str | None = None,
+    citation: str | None = None,
+) -> dict:
     """Verify a citation or case name and return its canonical form.
 
     Confirms the case exists and returns the exact case name, filing date,
@@ -1231,6 +1289,9 @@ def verify_citation(query: str, expected_case_name: str | None = None) -> dict:
         expected_case_name: Optional — the case name as it appears in the draft,
             to check against the canonical name for drift.
     """
+    query = query if query is not None else citation
+    if not query:
+        return {"found": False, "error": "Provide `query` (or `citation`)."}
     conn = get_connection(DB_PATH, read_only=True)
     try:
         row, matched_by, candidates = _resolve_opinion(conn, query, name_hint=expected_case_name)
@@ -1258,12 +1319,19 @@ def verify_citation(query: str, expected_case_name: str | None = None) -> dict:
             result["name_similarity"] = proofread.name_similarity(
                 expected_case_name, row["case_name"]
             )
+        pin_para = proofread.extract_pinpoint_paragraph(query)
+        if pin_para is not None:
+            for pnum, pos in proofread.paragraph_markers(row["text_content"]):
+                if pnum == pin_para:
+                    result["pinpoint_paragraph"] = pin_para
+                    result["writing"] = proofread.attribute_writing(row["text_content"], pos)
+                    break
         return result
     finally:
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Return all parallel citations for an ND case in Redbook order (neutral, N.D., N.W./2d/3d), keeping synthetic pre-1997 cites separate.", annotations=_READ_ONLY_TOOL)
 def get_parallel_citations(citation: str) -> dict:
     """Return the complete parallel-cite set for a case, in Redbook order.
 
@@ -1293,7 +1361,7 @@ def get_parallel_citations(citation: str) -> dict:
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Verify a quoted passage against an ND opinion verbatim (modulo typography/marked alterations), returning pinpoint ¶, word diff, and writing attribution.", annotations=_READ_ONLY_TOOL)
 def verify_quotation(citation: str, quote: str) -> dict:
     """Confirm a quoted passage appears verbatim in a case, with pinpoint ¶.
 
@@ -1332,6 +1400,10 @@ def verify_quotation(citation: str, quote: str) -> dict:
             "primary_citation": primary,
         }
         result.update(located)
+        if located.get("char_start") is not None:
+            result["writing"] = proofread.attribute_writing(
+                row["text_content"], located["char_start"]
+            )
         suffix = proofread.pinpoint_suffix(located)
         if suffix and primary:
             result["pinpoint"] = f"{primary}, {suffix}"
@@ -1356,11 +1428,51 @@ def verify_quotation(citation: str, quote: str) -> dict:
         conn.close()
 
 
-@mcp.tool()
+PINPOINT_MAX_RANGE = 20  # longer stretches belong to get_opinion_text(paragraphs=...)
+
+
+def _pinpoint_range(text: str, primary: str | None, para_range: tuple[int, int], base: dict) -> dict:
+    """get_pinpoint for an inclusive ¶ range: each ¶ with its text and writing."""
+    markers = proofread.paragraph_markers(text)
+    if not markers:
+        base["error"] = ("No paragraph markers in this opinion (typical of "
+                         "pre-1997 text); cannot pinpoint by ¶.")
+        return base
+    first, last = para_range
+    entries, missing = [], []
+    for n in range(first, last + 1):
+        extracted = proofread.extract_paragraph(text, n)
+        if extracted is None:
+            missing.append(n)
+            continue
+        para_text, truncated = extracted
+        offset = next((pos for num, pos in markers if num == n), None)
+        e = {"paragraph": n, "text": para_text, "truncated": truncated}
+        if offset is not None:
+            e["writing"] = proofread.attribute_writing(text, offset)
+        entries.append(e)
+    if not entries:
+        nums = [num for num, _ in markers]
+        base["error"] = f"Paragraph range ¶{first}-¶{last} not found."
+        base["available_range"] = [min(nums), max(nums)]
+        return base
+    lo, hi = entries[0]["paragraph"], entries[-1]["paragraph"]
+    suffix = f"¶ {lo}" if lo == hi else f"¶¶ {lo}-{hi}"
+    base.update({
+        "paragraph_range": [first, last],
+        "pinpoint": f"{primary}, {suffix}" if primary else None,
+        "paragraphs": entries,
+    })
+    if missing:
+        base["paragraphs_not_found"] = missing
+    return base
+
+@tool(description="Resolve an ND opinion pinpoint: paragraph number or range ('16-18') to text, or quote to pinpoint ¶, with separate-writing attribution. Read adjacent ¶¶ as one range; longer stretches: get_opinion_text(paragraphs=...). Accepts citation or query.", annotations=_READ_ONLY_TOOL)
 def get_pinpoint(
-    citation: str,
-    paragraph: int | None = None,
+    citation: str | None = None,
+    paragraph: int | str | None = None,
     quote: str | None = None,
+    query: str | None = None,
 ) -> dict:
     """Resolve a pinpoint: paragraph number → its text, or quote → its ¶.
 
@@ -1369,13 +1481,37 @@ def get_pinpoint(
     returns the ¶ it lives in (with verbatim status). Paragraph pinpoints
     require ¶ markers, present on most 1997+ opinions but not pre-1997 text.
 
+    `paragraph` also takes an inclusive range ("16-18", "¶16-¶18"), at most
+    PINPOINT_MAX_RANGE paragraphs: the answer then lists each ¶ with its own
+    text and writing attribution (a range can cross from the majority into a
+    separate writing), plus one pinpoint for the whole range. Models were
+    reading adjacent ¶¶ one call at a time (2026-12 transcripts: 312 of 1,537
+    requested ¶¶ sat next to another request), and they reach for this tool,
+    not get_opinion_text, to read paragraphs.
+
     Args:
         citation: A citation or case name identifying the opinion.
-        paragraph: Paragraph number to retrieve (e.g. 5 for ¶ 5).
+        paragraph: Paragraph number (e.g. 5 for ¶ 5) or range (e.g. "16-18").
         quote: A quoted passage whose paragraph should be located.
     """
+    citation = citation if citation is not None else query
+    if not citation:
+        return {"error": "Provide `citation` (or `query`)."}
     if (paragraph is None) == (quote is None):
         return {"error": "Provide exactly one of `paragraph` or `quote`."}
+    para_range = None
+    if isinstance(paragraph, str):
+        parsed = proofread.parse_range_spec(paragraph, allow_para_symbol=True)
+        if parsed is None:
+            return {"error": f"Invalid paragraph: {paragraph!r}. Expected e.g. 5 or '16-18'."}
+        if parsed[0] == parsed[1]:
+            paragraph = parsed[0]
+        elif parsed[1] - parsed[0] + 1 > PINPOINT_MAX_RANGE:
+            return {"error": (
+                f"Range ¶{parsed[0]}-¶{parsed[1]} is longer than {PINPOINT_MAX_RANGE} paragraphs; "
+                f"use get_opinion_text(paragraphs='{parsed[0]}-{parsed[1]}').")}
+        else:
+            para_range = parsed
 
     conn = get_connection(DB_PATH, read_only=True)
     try:
@@ -1399,6 +1535,9 @@ def get_pinpoint(
             "primary_citation": primary,
         }
 
+        if para_range is not None:
+            return _pinpoint_range(text, primary, para_range, base)
+
         if paragraph is not None:
             extracted = proofread.extract_paragraph(text, paragraph)
             if extracted is None:
@@ -1411,16 +1550,24 @@ def get_pinpoint(
                     base["error"] = f"Paragraph ¶{paragraph} not found."
                 return base
             para_text, truncated = extracted
+            para_offset = next(
+                (pos for num, pos in proofread.paragraph_markers(text) if num == paragraph),
+                None,
+            )
             base.update({
                 "paragraph": paragraph,
                 "pinpoint": f"{primary}, ¶ {paragraph}" if primary else None,
                 "text": para_text,
                 "truncated": truncated,
             })
+            if para_offset is not None:
+                base["writing"] = proofread.attribute_writing(text, para_offset)
             return base
 
         located = proofread.locate_quote(text, quote, cite_rows)
         base.update(located)
+        if located.get("char_start") is not None:
+            base["writing"] = proofread.attribute_writing(text, located["char_start"])
         suffix = proofread.pinpoint_suffix(located)
         if suffix and primary:
             base["pinpoint"] = f"{primary}, {suffix}"
@@ -1450,6 +1597,16 @@ def _scan_treatment(conn, cited_oid: int, scan_limit: int):
         "SELECT COUNT(*) AS n FROM cited_by WHERE cited_opinion_id = ?",
         (cited_oid,),
     ).fetchone()["n"]
+    # Every string the citing opinions may print for this case: its parallel
+    # cites, and the text jetcite recorded at each citing site (the older
+    # opinions space the reporter, "58 N. W. 454", which no stored cite does).
+    own_cites = _get_citations(conn, cited_oid)
+    as_printed: dict[int, set[str]] = {}
+    if own_cites:
+        for t in conn.execute(
+                f"SELECT opinion_id, raw_text FROM text_citations "
+                f"WHERE normalized IN ({','.join('?' * len(own_cites))})", own_cites):
+            as_printed.setdefault(t["opinion_id"], set()).add(t["raw_text"])
     citing_rows = conn.execute(
         """SELECT o.id, o.case_name, o.date_filed, o.text_content,
                   cb.citation AS matched_citation,
@@ -1466,11 +1623,12 @@ def _scan_treatment(conn, cited_oid: int, scan_limit: int):
 
     entries = []
     counts = {memo.NEGATIVE: 0, memo.DISTINGUISHED: 0,
-              memo.POSITIVE: 0, memo.NEUTRAL: 0}
+              memo.POSITIVE: 0, memo.NEUTRAL: 0, memo.NOT_READ: 0}
     for r in citing_rows:
-        ctx = memo.citing_context(r["text_content"], r["matched_citation"])
-        context = ctx.get("context") if ctx.get("found") else None
-        signal = memo.classify_treatment(context) if context else memo.NEUTRAL
+        ctx = memo.strongest_context(
+            r["text_content"],
+            [r["matched_citation"], *own_cites, *sorted(as_printed.get(r["id"], ()))])
+        context, signal = ctx["context"], ctx["signal"]
         counts[signal] += 1
         entries.append({
             # the citing opinion's own cite; `cited_as` is the string it used
@@ -1481,20 +1639,23 @@ def _scan_treatment(conn, cited_oid: int, scan_limit: int):
             "citing_citation": r["citing_primary"],
             "cited_as": r["matched_citation"],
             "date_filed": r["date_filed"],
-            "paragraph": ctx.get("paragraph"),
+            "paragraph": ctx["paragraph"],
             "context": context,
             "signal": signal,
+            "mentions": ctx["mentions"],
         })
     return total, len(citing_rows), counts, entries
 
 
-@mcp.tool()
+@tool(description="Scan citing ND opinions for sentence-local negative/positive treatment signals (overruled, distinguished, followed, etc.) with verbatim context.", annotations=_READ_ONLY_TOOL)
 def check_treatment(citation: str, limit: int = 50, scan_limit: int = 300) -> dict:
     """Citator: how later opinions have treated a case (KeyCite/Shepard's-style).
 
-    Aggregates opinions citing the target and, for each, returns the citing
-    sentence, its paragraph, and a CONSERVATIVE, NON-AUTHORITATIVE treatment
-    signal scanned from that sentence alone. Possible-negative and
+    Aggregates opinions citing the target and reads EVERY place each one cites
+    it, returning the passage with the strongest signal, its paragraph, and a
+    CONSERVATIVE, NON-AUTHORITATIVE treatment signal scanned from that passage
+    alone. A citing opinion whose citation could not be found in its stored
+    text is reported as "not read", never as neutral. Possible-negative and
     distinguished items are surfaced first so they are never truncated away.
 
     IMPORTANT: signals are heuristic — a citing sentence may use a treatment
@@ -1548,7 +1709,7 @@ def check_treatment(citation: str, limit: int = 50, scan_limit: int = 300) -> di
         conn.close()
 
 
-@mcp.tool()
+@tool(description="List all authorities cited by an ND opinion: ND cases, N.D.C.C. statutes, court rules, constitution, and admin code.", annotations=_READ_ONLY_TOOL)
 def get_cited_authorities(citation: str) -> dict:
     """Outbound authorities a case relies on, grouped by type.
 
@@ -1582,6 +1743,7 @@ def get_cited_authorities(citation: str) -> dict:
         other_cases, statutes, court_rules, constitution, regulations = (
             [], [], [], [], []
         )
+        other: dict[str, list[dict]] = {}   # any other cite_type, under its own name
         # Resolved in-corpus cases are deduped by opinion id: a case cited by
         # both its neutral and N.W. parallel is ONE authority, not two. The
         # canonical `cite` prefers the neutral form; the rest go in
@@ -1625,6 +1787,8 @@ def get_cited_authorities(citation: str) -> dict:
                 constitution.append(entry)
             elif t["cite_type"] == "regulation":
                 regulations.append(entry)
+            else:
+                other.setdefault(t["cite_type"], []).append(entry)
 
         # Finalize deduped cases: canonical cite (neutral preferred) + parallels.
         def _is_neutral(cite: str) -> bool:
@@ -1652,6 +1816,7 @@ def get_cited_authorities(citation: str) -> dict:
                 "court_rules": len(court_rules),
                 "constitution": len(constitution),
                 "regulations": len(regulations),
+                **{k: len(v) for k, v in other.items()},
             },
             "nd_cases": cases,
             "other_cases": other_cases,
@@ -1659,12 +1824,13 @@ def get_cited_authorities(citation: str) -> dict:
             "court_rules": court_rules,
             "constitution": constitution,
             "regulations": regulations,
+            "other_authorities": other,
         }
     finally:
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Return a structured overview of an ND opinion: metadata, parallel cites, disposition, voting record, syllabus/highlight, and citation counts.", annotations=_READ_ONLY_TOOL)
 def case_summary(citation: str) -> dict:
     """One-call bench-memo front matter for a case.
 
@@ -1747,7 +1913,7 @@ def case_summary(citation: str) -> dict:
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Trace subsequent procedural history of an ND opinion (rehearings, modifications, later appeals, and negative treatment signals).", annotations=_READ_ONLY_TOOL)
 def get_subsequent_history(citation: str) -> dict:
     """Related opinions sharing the case's docket (rehearings, supplemental, etc.).
 
@@ -1835,7 +2001,7 @@ def get_subsequent_history(citation: str) -> dict:
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Find ND opinions authored by a specific justice addressing a legal issue or search query, ranked by relevance.", annotations=_READ_ONLY_TOOL)
 def authoring_justice_on_issue(
     justice: str,
     issue: str,
@@ -1894,7 +2060,7 @@ def authoring_justice_on_issue(
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Terms-and-connectors search of ND opinions (|, /N, /s, /p, &, %, !, quotes, parens). Binds as Westlaw does, tightest first: |, /N, /s, /p, &, %. Words side by side join by AND, tighter than |.", annotations=_READ_ONLY_TOOL)
 def search_boolean(
     query: str,
     date_from: str | None = None,
@@ -1911,8 +2077,19 @@ def search_boolean(
     token-distance approximations — the translated FTS query and any
     approximation notes are returned for transparency.
 
+    Connectors bind in Westlaw's processing order, tightest first: `|`, then
+    `/N`, then `/s`, then `/p`, then `&`, then `%`; parentheses override. So
+    `a | b /5 c` is `(a | b) /5 c` and `a /p b & c` is `(a /p b) & c`. Words
+    side by side with no connector are joined by AND (not OR, as Westlaw
+    reads a space) and bind tighter than `|`: `pro se | self-represented` is
+    `(pro AND se) | self-represented`. `+N`/`+s`/`+p` are not supported.
+    If FTS5 still rejects the translation, the search falls back to the
+    query's words as literal terms and says so in `notes`.
+
     Args:
-        query: A terms-and-connectors query (e.g. `warrant /s nighttime % consent`).
+        query: A terms-and-connectors query, e.g. `warrant /s nighttime % consent`.
+            Binding, tightest first: |, /N, /s, /p, &, %; parentheses override;
+            words side by side are ANDed tighter than |.
         date_from: Filter to opinions filed on/after this date (YYYY-MM-DD).
         date_to: Filter to opinions filed on/before this date (YYYY-MM-DD).
         author: Filter by authoring justice's last name.
@@ -1944,11 +2121,42 @@ def search_boolean(
         sql += " ORDER BY rank LIMIT ?"
         params.append(limit)
 
+        fallback_used = False
+        original_fts = fts
         try:
-            rows = conn.execute(sql, params).fetchall()
-        except sqlite3.OperationalError as e:
-            return {"error": f"FTS5 rejected the translated query: {e}",
-                    "translated_query": fts, "notes": notes}
+            try:
+                rows = conn.execute(sql, params).fetchall()
+            except sqlite3.OperationalError:
+                raise  # a rejected query: retrying it cannot help
+            except sqlite3.DatabaseError as e:
+                # Not a syntax rejection. "database disk image is malformed"
+                # came back once (2026-12-22) from a file that matched its
+                # release checksum, so ask the same question again on a fresh
+                # connection before settling for a looser one. Logged because
+                # a recovered call looks clean in the tool log; the query
+                # itself is never logged.
+                print(f"ndlaw-mcp: search_boolean: {type(e).__name__}: {e}; "
+                      "retrying on a new connection", file=sys.stderr)
+                conn.close()
+                conn = get_connection(DB_PATH, read_only=True)
+                rows = conn.execute(sql, params).fetchall()
+        except sqlite3.DatabaseError as e:  # OperationalError included
+            if not isinstance(e, sqlite3.OperationalError):
+                print(f"ndlaw-mcp: search_boolean: retry failed: "
+                      f"{type(e).__name__}: {e}", file=sys.stderr)
+            fallback_fts = research.fts_query_quoted(query)
+            if not fallback_fts:
+                return {"error": f"The translated query failed: {e}",
+                        "translated_query": fts, "notes": notes}
+            params[0] = fallback_fts
+            try:
+                rows = conn.execute(sql, params).fetchall()
+            except sqlite3.DatabaseError as e2:
+                return {"error": f"Both the translated and fallback queries failed: {e2}",
+                        "translated_query": fallback_fts, "notes": notes}
+            fallback_used = True
+            fts = fallback_fts
+            notes = [*notes, f"The translated query failed ({e}); fell back to literal quoted terms."]
 
         results = []
         for row in rows:
@@ -1957,18 +2165,22 @@ def search_boolean(
             r["snippet"] = row["snippet"]
             results.append(r)
 
-        return {
+        resp = {
             "query": query,
             "translated_query": fts,
             "notes": notes,
             "count": len(results),
             "results": results,
         }
+        if fallback_used:
+            resp["fallback_used"] = True
+            resp["original_translated_query"] = original_fts
+        return resp
     finally:
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Faceted ND opinion search combining optional full-text query with date, author, case type, disposition, and 1997+ dissent/concurrence/unanimity filters.", annotations=_READ_ONLY_TOOL)
 def search_faceted(
     query: str | None = None,
     date_from: str | None = None,
@@ -2177,8 +2389,12 @@ def _match_cited_authorities(conn, spec: dict, authority: str) -> list[dict] | N
     return matched
 
 
-@mcp.tool()
-def find_opinions_construing(authority: str, limit: int = 50) -> dict:
+@tool(description="Find ND opinions citing an N.D.C.C. section, court rule, or constitutional provision, newest first, with construed_version status. Accepts authority or citation.", annotations=_READ_ONLY_TOOL)
+def find_opinions_construing(
+    authority: str | None = None,
+    limit: int = 50,
+    citation: str | None = None,
+) -> dict:
     """Find opinions that cite/construe an N.D.C.C. section, court rule, or
     constitutional provision.
 
@@ -2195,6 +2411,9 @@ def find_opinions_construing(authority: str, limit: int = 50) -> dict:
         authority: A statutory, court-rule, or constitutional reference.
         limit: Max opinions per matched authority (default 50, max 200).
     """
+    authority = authority if authority is not None else citation
+    if not authority:
+        return {"error": "Provide `authority` (or `citation`)."}
     limit = min(limit, 200)
     spec = research.normalize_authority(authority)
 
@@ -2360,7 +2579,9 @@ def _version_for_date(versions, date_filed: str | None):
     for v in versions:
         start = v["effective_start"] or "0000-01-01"
         end = v["effective_end"] or corpus.OPEN_ENDED
-        if start <= date_filed <= end:
+        # half-open [start, end), as everywhere else: an opinion filed the day
+        # new text took effect was filed under the new text
+        if start <= date_filed < end:
             return v
     return None
 
@@ -2385,9 +2606,9 @@ def _sole_rule_set(conn, opinion_id: int, number: str) -> str | None:
 _NOTES_ORDERS = ("weight", "recency", "depth")
 
 
-@mcp.tool()
+@tool(description="Annotated Notes of Decisions for an ND statute, rule, constitution, or admin-code section: ranked citing opinions, verbatim context, and subsection outline. Full by default; compact=True trims each opinion's citing sentences.", annotations=_READ_ONLY_TOOL)
 def get_notes_of_decisions(
-    authority: str,
+    authority: str | None = None,
     subsection: str | None = None,
     order: str = "weight",
     date_from: str | None = None,
@@ -2395,6 +2616,8 @@ def get_notes_of_decisions(
     limit: int = 20,
     offset: int = 0,
     scan_limit: int = 300,
+    compact: bool = False,
+    citation: str | None = None,
 ) -> dict:
     """Annotated "Notes of Decisions" for a statute, court rule, constitutional
     provision, or admin-code section: every citing opinion with its citing
@@ -2429,21 +2652,26 @@ def get_notes_of_decisions(
         offset: Pagination offset into the ordered entry list.
         scan_limit: Max (most-recent) citing opinions scanned (default 300);
             aggregates cover the scanned set.
+        compact: If True, keep each opinion's fields but return at most two
+            citing sentences, each cut to 240 characters (default False: full).
 
     For an N.D.C.C. section that took in the text of repealed sections (the
     provision crosswalk), ``predecessor_entries`` lists the opinions citing
     each predecessor, labeled and apart from ``entries``: three a predecessor,
     or up to ``limit`` when ``subsection`` names where the text now sits.
     """
+    authority = authority if authority is not None else citation
+    if not authority:
+        return {"error": "Provide `authority` (or `citation`)."}
     return _notes_of_decisions(authority, subsection, order, date_from, date_to,
-                               limit, offset, scan_limit)
+                               limit, offset, scan_limit, compact=compact)
 
 
 PREDECESSOR_PREVIEW = 3     # entries a predecessor shown when no subsection is asked for
 
 
 def _notes_of_decisions(authority, subsection, order, date_from, date_to, limit, offset,
-                        scan_limit, *, follow: bool = True) -> dict:
+                        scan_limit, *, follow: bool = True, compact: bool = False) -> dict:
     """get_notes_of_decisions. `follow` False: do not walk the provision
     crosswalk (the call is itself a walk to a predecessor)."""
     limit = min(limit, 100)
@@ -2658,7 +2886,7 @@ def _notes_of_decisions(authority, subsection, order, date_from, date_to, limit,
                 entry["provision_version_in_force"] = {
                     "effective_start": vrow["effective_start"],
                     "effective_end": vrow["effective_end"],
-                    "is_current": vrow["effective_end"] is None,
+                    "is_current": corpus.row_in_force(vrow),
                 }
             elif versions:
                 entry["provision_version_in_force"] = {
@@ -2787,7 +3015,34 @@ def _notes_of_decisions(authority, subsection, order, date_from, date_to, limit,
             if succ:
                 result["successor"] = [xwalk.block(r, "successor", with_changes=False) for r in succ]
                 result["successor_note"] = xwalk.NOT_A_REDIRECT
-        return result
+        if compact:
+            # Trim only the bulky part (the citing sentences). Every other field
+            # stays, so callers that key on oid / occurrence_source / url /
+            # per_curiam / pincite see the same entry shape in both modes.
+            compact_entries = []
+            for e in result["entries"]:
+                occs = e.get("occurrences") or []
+                trimmed_occs = []
+                for occ in occs[:2]:
+                    occ = dict(occ)
+                    ctx = occ.get("context", "")
+                    if len(ctx) > 240:
+                        occ["context"] = ctx[:237].rstrip() + "..."
+                    trimmed_occs.append(occ)
+                ce = dict(e)
+                ce["occurrences"] = trimmed_occs
+                if len(occs) > 2:
+                    ce["occurrences_truncated"] = len(occs) - 2
+                compact_entries.append(ce)
+            result["entries"] = compact_entries
+            if len(result["subsection_outline"]) > 20:
+                result["subsection_outline_total"] = len(result["subsection_outline"])
+                result["subsection_outline"] = result["subsection_outline"][:20]
+            if "amendments" in result and len(result["amendments"]) > 10:
+                result["amendments_truncated"] = True
+                result["amendments"] = result["amendments"][-10:]
+            result["compact"] = True
+        return _cap_response(result, list_key="entries")
     finally:
         conn.close()
 
@@ -3204,7 +3459,7 @@ def _chapter_xrefs(conn, attached: dict, ckind: str, chapter: dict,
     }
 
 
-@mcp.tool()
+@tool(description="Trace cross-references from and to an ND statutory, constitutional, rule, or admin-code provision, optionally as_of_date or filtered by role.", annotations=_READ_ONLY_TOOL)
 def get_provision_xrefs(
     citation: str, as_of_date: str | None = None, limit: int = 50,
     role: str | None = None,
@@ -3444,7 +3699,19 @@ def _relocation_fields(conn, alias: str, citation: str, as_of_date: str | None,
     return out
 
 
-@mcp.tool()
+_CORPUS_LABELS = {**{k: v["label"] for k, v in corpus.CORPORA.items()},
+                  "sl": sl_corpus.SL_CORPUS["label"], "ndji": ndji_corpus.NDJI_CORPUS["label"],
+                  "hist": hist_corpus.HIST_CORPUS["label"], "ag": ag_corpus.AG_CORPUS["label"],
+                  "jeac": jeac_corpus.JEAC_CORPUS["label"]}
+_RECORD_ANSWERS = {"session_law": sl_corpus.chapter_answer,
+                   "instruction": ndji_corpus.instruction_answer,
+                   "earlier_code": hist_corpus.section_answer}
+_OTHER_TOOL = {"ag_opinion": ("an Attorney General opinion", "lookup_ag_opinion"),
+               "jeac_opinion": ("an ethics-committee opinion", "lookup_jeac_opinion"),
+               "opinion": ("a court opinion", "lookup_opinion")}
+
+
+@tool(description="Look up ND primary law text (N.D.C.C., Constitution, Court Rules, N.D.A.C., NDJI, Session Laws, or historical codes) with optional as_of_date and defined_terms.", annotations=_READ_ONLY_TOOL)
 def lookup_authority(citation: str, as_of_date: str | None = None,
                      defined_terms: bool = True) -> dict:
     """Retrieve the text of a ND constitutional, statutory, court-rule, or
@@ -3528,65 +3795,30 @@ def lookup_authority(citation: str, as_of_date: str | None = None,
         defined_terms: Include the governing definitions for an N.D.C.C. section
             (default True); pass False for the section text alone.
     """
-    sl_spec = sl_corpus.parse_cite(citation)
-    if sl_spec:
-        # A session-law chapter or act section ("2019 N.D. Sess. Laws ch. 404, § 2",
-        # "S.L. 2019, ch. 404"): an act is a dated event, so the answer is the act's
-        # record — bill, title, status, effective date, the sections it touched —
-        # and as_of_date does not apply.
-        conn = _conn_with_corpora()
-        try:
-            if "sl" not in {r["name"] for r in conn.execute("PRAGMA database_list")}:
-                return {"found": False, "citation": citation, "corpus": "sl",
-                        "error": f"The {sl_corpus.SL_CORPUS['label']} corpus is not installed on this server."}
-            return sl_corpus.chapter_answer(conn, sl_spec, citation)
-        finally:
-            conn.close()
-    ndji_spec = ndji_corpus.parse_cite(citation)
-    if ndji_spec:
-        # A pattern jury instruction ("NDJI-Civil C-2.05", "N.D.J.I. K-18.01"): one edition
-        # is held, so as_of_date does not apply; the answer says which citing opinions
-        # predate the instruction's revision.
-        conn = _conn_with_corpora()
-        try:
-            if "ndji" not in {r["name"] for r in conn.execute("PRAGMA database_list")}:
-                return {"found": False, "citation": citation, "corpus": "ndji",
-                        "error": f"The {ndji_corpus.NDJI_CORPUS['label']} corpus is not installed on this server."}
-            return ndji_corpus.instruction_answer(conn, ndji_spec, citation)
-        finally:
-            conn.close()
-    hist_spec = hist_corpus.parse_cite(citation)
-    if hist_spec:
-        # A section of a code before the Century Code ("N.D.C.L. 1913 § 6877",
-        # "Comp. Laws 1913, § 6877", "N.D.R.C. 1943 § 35-1304"): the answer is its
-        # derivation chain, not text, and as_of_date does not apply.
-        conn = _conn_with_corpora()
-        try:
-            if "hist" not in {r["name"] for r in conn.execute("PRAGMA database_list")}:
-                return {"found": False, "citation": citation, "corpus": "hist",
-                        "error": f"The {hist_corpus.HIST_CORPUS['label']} corpus is not installed on this server."}
-            return hist_corpus.section_answer(conn, hist_spec, citation)
-        finally:
-            conn.close()
-    spec = research.normalize_authority(citation)
-    ckind = KIND_TO_CORPUS.get(spec["kind"])
-    if not ckind:
-        return {"error": f"Couldn't recognize a ND primary-law citation in: {citation}"}
-
     conn = _conn_with_corpora()
     try:
-        alias = _attached_corpora(conn).get(ckind)
-        if not alias:
-            return {
-                "found": False,
-                "citation": citation,
-                "corpus": ckind,
-                "error": f"The {corpus.CORPORA[ckind]['label']} corpus is not installed on this server.",
-            }
-        chapter = _chapter_answer(conn, alias, ckind, spec, citation,
-                                  as_of_date)
-        if chapter is not None:
-            return chapter
+        r = resolver.resolve(conn, citation)
+        if not r.installed:
+            return {"found": False, "citation": citation, "corpus": r.corpus,
+                    "error": f"The {_CORPUS_LABELS[r.corpus]} corpus is not installed on this server."}
+        # Three kinds with a record of their own and no versions, so as_of_date does
+        # not apply: an act is a dated event; one edition of the jury instructions is
+        # held; a section of a code before the Century Code is a derivation chain. Each
+        # answers for a number it lacks, too (a withdrawn instruction, a section known
+        # only from later notes).
+        if r.kind in _RECORD_ANSWERS:
+            return _RECORD_ANSWERS[r.kind](conn, r.spec, citation)
+        if r.kind in _OTHER_TOOL:
+            what, tool = _OTHER_TOOL[r.kind]
+            return {"found": False, "citation": citation,
+                    "error": f"{citation} is {what}, not a provision: use {tool}."}
+        spec = r.spec
+        ckind = r.corpus
+        if r.kind not in ("chapter", "provision"):
+            return {"error": f"Couldn't recognize a ND primary-law citation in: {citation}"}
+        alias = _attached_corpora(conn)[ckind]
+        if r.kind == "chapter":
+            return _chapter_answer(conn, alias, ckind, spec, citation, as_of_date)
         lookup_cite = _best_cite(conn, alias, spec, citation)
         row = corpus.lookup_provision_version(conn, alias, lookup_cite, as_of_date)
         warning = None
@@ -4046,7 +4278,7 @@ def lookup_authority(citation: str, as_of_date: str | None = None,
         conn.close()
 
 
-@mcp.tool()
+@tool(description="List ND Constitutional amendment events chronologically with optional date range, election dates, and affected provisions.", annotations=_READ_ONLY_TOOL)
 def constitutional_amendments(
     date_from: str | None = None, date_to: str | None = None, limit: int = 200,
 ) -> dict:
@@ -4055,9 +4287,10 @@ def constitutional_amendments(
     Returns every amendment from ndconst.org's authoritative table (1889–present,
     ~167 amendments) with its effective date, election date, affected section(s),
     subject, and a link to the enacting session law. Optionally filter by
-    effective-date range (ISO ``YYYY-MM-DD``). Note: pre-1996 amendments list the
-    section numbers in effect at the time (the Constitution was renumbered in
-    1996), so those do not map to current article/section citations.
+    effective-date range (ISO ``YYYY-MM-DD``). Note: amendments before the 1981
+    reorganization cite the original sequential section numbers in effect at
+    the time, not today's article/section citations; lookup_authority bridges
+    the two numberings.
 
     Args:
         date_from: Only amendments effective on/after this ISO date.
@@ -4090,6 +4323,10 @@ def constitutional_amendments(
             "date_from": date_from,
             "date_to": date_to,
             "count": len(rows),
+            "note": ("Amendments before the 1981 reorganization cite the original "
+                     "sequential section numbers in effect at the time, not today's "
+                     "article/section citations; lookup_authority bridges the two "
+                     "numberings."),
             "amendments": [
                 {
                     "amendment_number": r["amendment_number"],
@@ -4106,8 +4343,8 @@ def constitutional_amendments(
         conn.close()
 
 
-@mcp.tool()
-def get_authority_history(citation: str) -> dict:
+@tool(description="Show amendment chronology and captured versions of an ND constitutional, statutory, rule, or admin-code provision. Compact by default (compact=False for excerpts).", annotations=_READ_ONLY_TOOL)
+def get_authority_history(citation: str, compact: bool = True) -> dict:
     """Show the amendment history of a ND constitutional, statutory, court-rule,
     or administrative provision — every version with its effective dates and the
     authority that enacted or amended it.
@@ -4261,12 +4498,29 @@ def get_authority_history(citation: str) -> dict:
             note = rule_notes.fetch(conn, alias, prov["id"])
             if note:
                 result["explanatory_note"] = note
-        return result
+        if compact:
+            result["compact"] = True
+            for v in result.get("captured_versions", []):
+                v.pop("excerpt", None)
+                v.pop("source_url", None)
+            amends = result.get("amendments", [])
+            compact_amends = []
+            for a in amends[-25:]:
+                ca = {
+                    k: a[k]
+                    for k in ("amendment_number", "action", "effective_date", "authority", "recorded_under")
+                    if k in a and a[k] is not None
+                }
+                compact_amends.append(ca)
+            if len(amends) > 25:
+                result["amendments_truncated"] = True
+            result["amendments"] = compact_amends
+        return _cap_response(result, list_key="amendments")
     finally:
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Full-text search across ND primary-law corpora (N.D.C.C., Constitution, Court Rules, N.D.A.C., NDJI), optionally filtered by corpus_name or as_of_date.", annotations=_READ_ONLY_TOOL)
 def search_authority(
     query: str, corpus_name: str | None = None,
     as_of_date: str | None = None, limit: int = 20,
@@ -4345,7 +4599,7 @@ def search_authority(
                 "citation": r["citation"],
                 "heading": r["heading"],
                 "effective_start": r["effective_start"],
-                "is_current": r["effective_end"] is None,
+                "is_current": corpus.row_in_force(r),
                 "excerpt": r["excerpt"] if ">>>" in r["excerpt"] else r["excerpt_any"],
             } for r in rows]
 
@@ -4370,7 +4624,7 @@ def search_authority(
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Find ND opinions textually and citation-wise similar to a seed opinion.", annotations=_READ_ONLY_TOOL)
 def more_like_this(citation: str, limit: int = 10) -> list[dict]:
     """Find opinions doctrinally similar to a given case (hybrid ranking).
 
@@ -4458,7 +4712,7 @@ def more_like_this(citation: str, limit: int = 10) -> list[dict]:
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Scan draft text for ND case citations and flag any with negative treatment signals (overruled, abrogated, superseded) in citing opinions.", annotations=_READ_ONLY_TOOL)
 def detect_overruled_in_draft(
     draft_text: str,
     scan_limit: int = 200,
@@ -4573,7 +4827,7 @@ def _flag(severity: str, ftype: str, message: str, **evidence) -> dict:
     return {"severity": severity, "type": ftype, "message": message, **evidence}
 
 
-@mcp.tool()
+@tool(description="Run automated checks on draft text: citation verification, quotation accuracy, negative treatment, and point-in-time statutory currency (checks configurable).", annotations=_READ_ONLY_TOOL)
 def check_draft(
     draft_text: str,
     as_of_date: str | None = None,
@@ -4609,8 +4863,14 @@ def check_draft(
     doesn't resolve · S3 possible negative treatment · S4 authority currency /
     bad pinpoint · S5 name drift / missing neutral cite.
 
-    Heuristic and NON-authoritative throughout: extraction is regex-based
-    (foreign/federal authority is listed as unchecked, not verified), quote
+    What it saw and did NOT check is in `unchecked.citations_seen_not_checked`,
+    by kind: federal and other states' cases, statutes and rules, and North
+    Dakota forms this tool does not verify (session laws, jury instructions,
+    Attorney General and ethics opinions, earlier codes), these last with the
+    tool to check them with. No flags means nothing wrong was found in what WAS
+    checked; report this list along with the flags.
+
+    Heuristic and NON-authoritative throughout: extraction is regex-based, quote
     attribution follows the nearest-cite convention and can misattribute,
     bracketed alterations and ellipses in quotes surface as differences, and
     treatment signals are sentence-local. Read every flag's context before
@@ -4668,8 +4928,9 @@ def check_draft(
                 span_oid[s["start"]] = row["id"]
                 info = op_info.setdefault(
                     row["id"], {"row": row, "cites": set(), "antecedents": set(),
-                                "first_span": s})
+                                "paragraphs": set(), "first_span": s})
                 info["cites"].add(cite)
+                info["paragraphs"].update(s.get("paragraphs") or ())
                 if s.get("antecedent"):
                     info["antecedents"].add(s["antecedent"])
             if len(oids_for_cite) == 1 and None not in oids_for_cite:
@@ -4737,6 +4998,24 @@ def check_draft(
                             proofread.order_citations(crows)[0],
                             row["date_filed"]),
                     ))
+                # A paragraph past the last one is a wrong pinpoint. One missing
+                # from the middle may be a marker our text lost, so it is
+                # reported as unchecked. An opinion with no markers has none to test.
+                have = {n for n, _ in proofread.paragraph_markers(row["text_content"] or "")}
+                for n in sorted(info["paragraphs"] - have):
+                    if have and n > max(have):
+                        flags.append(_flag(
+                            "S4", "paragraph_not_in_opinion",
+                            f"The draft pinpoints ¶ {n} of {row['case_name']}, but "
+                            f"the opinion ends at ¶ {max(have)}.",
+                            cited_as=sorted(info["cites"]), paragraph=n,
+                        ))
+                    else:
+                        unchecked.setdefault("paragraph_pinpoints", []).append({
+                            "cited_as": sorted(info["cites"]), "paragraph": n,
+                            "reason": ("the stored text has no marker for this paragraph" if have
+                                       else "the stored text has no paragraph numbers"),
+                        })
                 clear_citations.append({
                     "type": "case",
                     "cited_as": sorted(info["cites"]),
@@ -4749,6 +5028,7 @@ def check_draft(
         for a in ext["authorities"]:
             by_auth.setdefault((a["kind"], a["citation"]), []).append(a)
         auth_provisions: dict[str, sqlite3.Row] = {}   # citation -> version row
+        rule_blocks: dict[str, tuple[str, str]] = {}   # Jud. Conduct rule cite -> (number, text)
         for (kind, citation), spans in sorted(by_auth.items(),
                                               key=lambda kv: kv[0][1]):
             alias = attached.get(KIND_TO_CORPUS[kind])
@@ -4757,28 +5037,58 @@ def check_draft(
                     corpus.CORPORA[KIND_TO_CORPUS[kind]]["label"])
                 continue
             q = f"{alias}."
-            if citation.startswith("N.D.C.C. ch. "):
-                chnum = citation.rsplit(" ", 1)[1]
-                exists = conn.execute(
+            res = resolver.resolve(conn, citation)
+            split = corpus.split_chapter_citation(citation)
+            if split:
+                ckind, chnum = split
+                # a chapter repealed whole has no section left in
+                # `provisions`, but the resolver knows it
+                ch = res.row if res.kind == "chapter" else None
+                exists = ch is not None or conn.execute(
                     f"SELECT 1 FROM {q}provisions WHERE citation LIKE ? LIMIT 1",
-                    (f"N.D.C.C. § {chnum}-%",),
+                    (f"{corpus.NUMBERED_CODES[ckind][0]}{chnum}-%",),
                 ).fetchone()
+                if ch is not None and ch["status"] != "active" and "currency" in active:
+                    flags.append(_flag(
+                        "S4", "authority_not_active",
+                        f"{citation} is {ch['status']}"
+                        + (f" — {ch['repeal_note']}" if ch["repeal_note"] else "")
+                        + ". Confirm the draft means the chapter as it stood, not current law.",
+                        cited_as=citation, status=ch["status"],
+                    ))
                 if exists:
                     clear_citations.append({"type": kind, "cited_as": citation,
-                                            "canonical": citation})
+                                            "canonical": citation,
+                                            **({"status": ch["status"]} if ch is not None else {})})
                 elif "citations" in active:
                     flags.append(_flag(
                         "S2", "unresolved_authority",
-                        f"No N.D.C.C. chapter {chnum} exists — possible typo.",
+                        f"No {citation.split(' ch. ')[0]} chapter {chnum} exists — possible typo.",
                         cited_as=citation,
                         draft_context=_draft_ctx(draft_text, spans[0]["start"],
                                                  spans[0]["end"]),
                     ))
                 continue
-            prov = corpus.lookup_provision_version(conn, alias, citation,
-                                                   as_of_date)
+            stored = res.citation if res.found and res.kind == "provision" else citation
+            prov = corpus.lookup_provision_version(conn, alias, stored, as_of_date)
+            # A Code of Judicial Conduct rule is stored inside its Canon: a
+            # number the Canon has no heading for does not exist, and a
+            # quotation is checked against the rule's own text.
+            jr = corpus.jud_conduct_rule(citation) if prov is not None and kind == "court_rule" else None
+            if jr and prov["citation"] == jr[0]:
+                block = corpus.jud_conduct_rule_slice(prov["text_content"], jr[1])
+                if block is None:
+                    if "citations" in active:
+                        flags.append(_flag(
+                            "S2", "unresolved_authority",
+                            f"{jr[0]} has no Rule {jr[1]} — possible typo.",
+                            cited_as=citation,
+                            draft_context=_draft_ctx(draft_text, spans[0]["start"], spans[0]["end"]),
+                        ))
+                    continue
+                rule_blocks[citation] = (jr[1], block)
             if prov is None:
-                key = corpus.resolve_cite_key(conn, alias, citation)
+                key = corpus.resolve_cite_key(conn, alias, stored)
                 floor = (conn.execute(
                     f"SELECT MIN(COALESCE(v.effective_start, '0000-01-01')) "
                     f"FROM {alias}.provisions p JOIN {alias}.provision_versions v "
@@ -4814,6 +5124,17 @@ def check_draft(
                     ))
                 continue
             auth_provisions[citation] = prov
+            # With no date asked, a section whose only text is posted for a day
+            # still ahead resolves to that text. It is not the law yet.
+            if ("currency" in active and as_of_date is None
+                    and (prov["effective_start"] or "") > datetime.date.today().isoformat()):
+                flags.append(_flag(
+                    "S4", "not_yet_in_force",
+                    f"{prov['citation']} takes effect {prov['effective_start']}; the text "
+                    "held for it is not yet in force.",
+                    cited_as=citation, effective_start=prov["effective_start"],
+                    draft_context=_draft_ctx(draft_text, spans[0]["start"], spans[0]["end"]),
+                ))
             # A cited case that itself cites this N.D.C.C. section but was filed
             # before the section's current text took effect construed an earlier
             # version. Skipped when the draft is anchored before that date: then
@@ -4929,9 +5250,23 @@ def check_draft(
                         continue
                     target_text = prov["text_content"]
                     target_label = prov["citation"]
+                    if attributed_to in rule_blocks:
+                        target_text = rule_blocks[attributed_to][1]
+                        target_label = attributed_to
 
                 loc = proofread.locate_quote(target_text, qt["quote"])
                 if loc.get("found"):
+                    if loc.get("omits_negation"):
+                        flags.append(_flag(
+                            "S1", "ellipsis_omits_negation",
+                            f"The quotation attributed to {target_label} replaces words that "
+                            "include a negation with an ellipsis. Check that the omission does "
+                            "not change the meaning.",
+                            attributed_to=target_label, quote=qt["quote"][:200],
+                            omitted=loc["omits_negation"],
+                            draft_context=_draft_ctx(draft_text, qt["start"], qt["end"]),
+                        ))
+                        continue
                     # Stage 4 ruling 4: a version no source confirms (the old side of an
                     # amending act, tier 2) cannot VERIFY a quotation; it can only agree
                     recital = (corpus.recital_of(prov) if cite["kind"] != "case" else None)
@@ -4968,14 +5303,16 @@ def check_draft(
                 drifted = None
                 if cite["kind"] != "case":
                     prov = auth_provisions[attributed_to]
+                    rule_no = rule_blocks.get(attributed_to, (None,))[0]
                     for v in conn.execute(
                         f"SELECT * "
                         f"FROM {attached[KIND_TO_CORPUS[cite['kind']]]}."
                         f"provision_versions WHERE provision_id = ? AND id != ?",
                         (prov["provision_id"], prov["id"]),
                     ):
-                        if proofread.locate_quote(
-                                v["text_content"], qt["quote"]).get("found"):
+                        old_text = (corpus.jud_conduct_rule_slice(v["text_content"], rule_no) or ""
+                                    if rule_no else v["text_content"])
+                        if proofread.locate_quote(old_text, qt["quote"]).get("found"):
                             drifted = v
                             break
                 if drifted is not None:
@@ -5025,6 +5362,12 @@ def check_draft(
             for oid in oids:
                 total, scanned, counts, entries = _scan_treatment(
                     conn, oid, scan_limit)
+                if scanned < total or counts[memo.NOT_READ]:
+                    unchecked.setdefault("citing_opinions_not_read", []).append({
+                        "cited_as": sorted(op_info[oid]["cites"]),
+                        "total_citing": total,
+                        "read": scanned - counts[memo.NOT_READ],
+                    })
                 neg = [e for e in entries
                        if e["signal"] in (memo.NEGATIVE, memo.DISTINGUISHED)]
                 if not neg:
@@ -5050,6 +5393,11 @@ def check_draft(
         if ext["federal_rules"]:
             unchecked["federal_rules"] = sorted(
                 {a["citation"] for a in ext["federal_rules"]})
+        seen = citeshape.report(citeshape.unchecked_citations(
+            draft_text, ext["cases"] + ext["authorities"] + ext["federal_rules"]
+            + ext["ambiguous_rules"]))
+        if seen:
+            unchecked["citations_seen_not_checked"] = seen
         if ext["ambiguous_rules"]:
             unchecked["ambiguous_rule_references"] = [
                 _draft_ctx(draft_text, a["start"], a["end"])
@@ -5076,6 +5424,7 @@ def check_draft(
                 "quotations_checked": quotes_checked,
                 "quotations_clear": quotes_clear,
                 "treatment_checked": treatment_checked,
+                "citations_seen_not_checked": sum(k["count"] for k in seen.values()),
                 "flag_counts": flag_counts,
             },
             "flags": flags,
@@ -5084,7 +5433,8 @@ def check_draft(
             "unchecked": unchecked,
             "note": (
                 "Heuristic proofreading aid, NOT a verdict. Extraction is "
-                "regex-based; foreign/federal authority is unchecked; quote "
+                "regex-based; citations_seen_not_checked (under unchecked) lists "
+                "what was not verified, foreign and federal authority included; quote "
                 "attribution follows the nearest-cite convention and can "
                 "misattribute (a misquotation flag may mean wrong attribution); "
                 "bracketed alterations and ellipses surface as differences; "
@@ -5125,7 +5475,7 @@ def _ag_opinion_summary(row) -> dict:
     }
 
 
-@mcp.tool()
+@tool(description="Full-text search across ND Attorney General opinions, optionally filtered by opinion_type (L, O, F, etc.) or year.", annotations=_READ_ONLY_TOOL)
 def search_ag_opinions(
     query: str,
     opinion_type: str | None = None,
@@ -5175,9 +5525,12 @@ def search_ag_opinions(
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Look up an ND Attorney General opinion by number (e.g. '2015-L-12') with metadata, cited authorities, and optional text (max 50,000 chars).", annotations=_READ_ONLY_TOOL)
 def lookup_ag_opinion(
-    opinion_number: str, include_text: bool = False, text_limit: int = 5000
+    opinion_number: str | None = None,
+    include_text: bool = False,
+    text_limit: int = 5000,
+    citation: str | None = None,
 ) -> dict:
     """Retrieve a ND Attorney General opinion by its number (e.g. "2015-L-12").
 
@@ -5189,6 +5542,10 @@ def lookup_ag_opinion(
         include_text: If true, include the opinion text (truncated to text_limit).
         text_limit: Max characters of text to return (default 5000).
     """
+    opinion_number = opinion_number if opinion_number is not None else citation
+    if not opinion_number:
+        return {"found": False, "error": "Provide `opinion_number` (or `citation`)."}
+    text_limit = min(max(text_limit, 1), 50000)
     conn = _ag_conn_or_none()
     if conn is None:
         return _AG_NOT_INSTALLED
@@ -5223,7 +5580,7 @@ def lookup_ag_opinion(
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Find ND Attorney General opinions that cite a given statute, rule, constitutional provision, or court opinion.", annotations=_READ_ONLY_TOOL)
 def get_ag_opinions_citing(citation: str, limit: int = 20) -> dict:
     """Find ND Attorney General opinions that cite a given authority.
 
@@ -5294,8 +5651,12 @@ def get_ag_opinions_citing(citation: str, limit: int = 20) -> dict:
         conn.close()
 
 
-@mcp.tool()
-def get_court_opinions_citing_ag(opinion_number: str, limit: int = 20) -> dict:
+@tool(description="Find ND court opinions that cite a given Attorney General opinion number, newest first.", annotations=_READ_ONLY_TOOL)
+def get_court_opinions_citing_ag(
+    opinion_number: str | None = None,
+    limit: int = 20,
+    citation: str | None = None,
+) -> dict:
     """Find ND Supreme Court / Court of Appeals opinions that cite a given AG opinion.
 
     The inbound direction of the AG citation graph. Court opinions cite AG
@@ -5308,6 +5669,9 @@ def get_court_opinions_citing_ag(opinion_number: str, limit: int = 20) -> dict:
         opinion_number: The AG opinion number, e.g. "2015-O-13" or "75-18".
         limit: Maximum court opinions to return (default 20, max 100).
     """
+    opinion_number = opinion_number if opinion_number is not None else citation
+    if not opinion_number:
+        return {"found": False, "error": "Provide `opinion_number` (or `citation`)."}
     limit = min(limit, 100)
     conn = _conn_with_corpora()
     try:
@@ -5390,7 +5754,14 @@ def _jeac_opinion_summary(row) -> dict:
     }
 
 
-@mcp.tool()
+JEAC_CODE_NOTE = (
+    "Per the committee: before relying on an opinion, compare its rule/canon references "
+    "with the current Code of Judicial Conduct; the Code has been restructured since many "
+    "were issued."
+)
+
+
+@tool(description="Full-text search across ND Judicial Ethics Advisory Committee (JEAC) opinions, optionally filtered by year. Per the committee: compare an opinion's canon/rule references with the current Code before relying on it.", annotations=_READ_ONLY_TOOL)
 def search_jeac_opinions(query: str, year: int | None = None, limit: int = 20) -> list[dict]:
     """Full-text search across ND Judicial Ethics Advisory Committee opinions
     (1990–present).
@@ -5433,9 +5804,12 @@ def search_jeac_opinions(query: str, year: int | None = None, limit: int = 20) -
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Look up an ND Judicial Ethics Advisory Committee (JEAC) opinion by number (e.g. '96-1') with digest, cited authorities, and optional text (max 50,000 chars).", annotations=_READ_ONLY_TOOL)
 def lookup_jeac_opinion(
-    opinion_number: str, include_text: bool = False, text_limit: int = 8000
+    opinion_number: str | None = None,
+    include_text: bool = False,
+    text_limit: int = 8000,
+    citation: str | None = None,
 ) -> dict:
     """Retrieve a ND Judicial Ethics Advisory Committee opinion by number
     (e.g. "96-1" or "2016-2").
@@ -5450,6 +5824,10 @@ def lookup_jeac_opinion(
         include_text: If true, include the opinion text (truncated to text_limit).
         text_limit: Max characters of text to return (default 8000).
     """
+    opinion_number = opinion_number if opinion_number is not None else citation
+    if not opinion_number:
+        return {"found": False, "error": "Provide `opinion_number` (or `citation`)."}
+    text_limit = min(max(text_limit, 1), 50000)
     conn = _jeac_conn_or_none()
     if conn is None:
         return _JEAC_NOT_INSTALLED
@@ -5478,12 +5856,13 @@ def lookup_jeac_opinion(
         if include_text and row["text_content"]:
             result["text"] = row["text_content"][:text_limit]
             result["text_truncated"] = len(row["text_content"]) > text_limit
+        result["note"] = JEAC_CODE_NOTE
         return result
     finally:
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Find ND JEAC opinions that cite a given judicial conduct canon, statute, rule, or court opinion.", annotations=_READ_ONLY_TOOL)
 def get_jeac_opinions_citing(citation: str, limit: int = 20) -> dict:
     """Find ND Judicial Ethics Advisory Committee opinions that cite a given
     authority.
@@ -5536,8 +5915,12 @@ def get_jeac_opinions_citing(citation: str, limit: int = 20) -> dict:
         conn.close()
 
 
-@mcp.tool()
-def get_court_opinions_citing_jeac(opinion_number: str | None = None, limit: int = 20) -> dict:
+@tool(description="Find ND court opinions referencing a JEAC opinion number (or omit to list all court references to JEAC).", annotations=_READ_ONLY_TOOL)
+def get_court_opinions_citing_jeac(
+    opinion_number: str | None = None,
+    limit: int = 20,
+    citation: str | None = None,
+) -> dict:
     """Find ND Supreme Court / Court of Appeals opinions that reference a JEAC
     opinion (or the committee at all).
 
@@ -5552,6 +5935,8 @@ def get_court_opinions_citing_jeac(opinion_number: str | None = None, limit: int
             list every court reference to the committee.
         limit: Maximum court opinions to return (default 20, max 100).
     """
+    if opinion_number is None and citation is not None:
+        opinion_number = citation
     limit = min(limit, 100)
     conn = _conn_with_corpora()
     try:
@@ -5612,7 +5997,7 @@ def _figure_cites(conn, citation: str) -> list[str]:
     return list(dict.fromkeys([cite] + [r["citation"] for r in _citation_rows(conn, row["id"])]))
 
 
-@mcp.tool()
+@tool(description="List figures, diagrams, or maps embedded in an ND opinion with captions and indices.", annotations=_READ_ONLY_TOOL)
 def get_opinion_figures(citation: str) -> dict:
     """List the figures reproduced in an opinion (plat maps, survey drawings, photos,
     diagrams, tables-as-image).
@@ -5656,7 +6041,7 @@ def get_opinion_figures(citation: str) -> dict:
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Retrieve a specific figure image from an ND opinion by citation and 1-based fig_index.", annotations=_READ_ONLY_TOOL)
 def get_opinion_figure_image(citation: str, fig_index: int = 1):
     """Return one figure's image from an opinion, as viewable image content.
 
@@ -5688,7 +6073,7 @@ def get_opinion_figure_image(citation: str, fig_index: int = 1):
         conn.close()
 
 
-@mcp.tool()
+@tool(description="Extract structured tables from an ND opinion in markdown or structured format.", annotations=_READ_ONLY_TOOL)
 def get_opinion_tables(citation: str, format: str = "markdown") -> dict:
     """Return the reconstructed data tables in an opinion, structured for reading.
 
@@ -5750,7 +6135,7 @@ def get_opinion_tables(citation: str, format: str = "markdown") -> dict:
 # Citation-URL web interface (PLAN-web-interface.md): mounts /2020ND30-style
 # opinion pages, /cite resolver, and /citing//cited subpages on the same app
 # that serves /mcp. No-op for stdio transport (routes are never hit).
-@mcp.tool()
+@tool(description="Report a defect in this corpus's stored text (garbled words, misplaced paragraph, wrong version or document) for human review. Not for disagreement with the law or questions. Append-only write.", annotations=_WRITE_REPORT_TOOL)
 def report_corpus_issue(
     citation: str, issue: str, text_as_served: str | None = None,
     text_expected: str | None = None, source_url: str | None = None,
@@ -5772,7 +6157,8 @@ def report_corpus_issue(
 
     Args:
         citation: The authority whose text looks wrong (opinion, N.D.C.C.
-            section, rule, constitutional provision, admin-code section) —
+            section, rule, constitutional provision, admin-code section,
+            pattern jury instruction such as "NDJI-Criminal K-5.60") —
             as precise as you can (include as_of_date context in `issue`).
         issue: One to three sentences: what looks wrong, where in the text
             (paragraph / subsection), and why you think so.
@@ -5836,7 +6222,19 @@ def main():
 
         # Rate limits first (outermost): an over-budget request is refused
         # before it waits for an in-flight slot.
+        #
+        # host_origin_protection=False: fastmcp >= 3.4.16 guards Host/Origin
+        # in "auto" mode whenever the server binds a loopback address, which
+        # is exactly how it runs behind the reverse proxy (127.0.0.1), so
+        # every request carrying the public Host (ndlaw.org, mcp.ndconst.org)
+        # got 421 Misdirected Request: the v4.5.0 deploy was down for ~13
+        # minutes on 2026-12-18 until a drop-in set
+        # FASTMCP_HTTP_HOST_ORIGIN_PROTECTION=false. The guard defends a
+        # LOCAL server from DNS rebinding; this one is public and the proxy
+        # already routes by host. tests/test_host_guard.py starts this entry
+        # point on loopback and sends a public Host.
         mcp.run(transport=norm, host=host, port=port,
+                host_origin_protection=False,
                 middleware=ratelimit.middleware_from_env()
                 + concurrency.middleware_from_env())
     else:

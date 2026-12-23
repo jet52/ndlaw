@@ -19,28 +19,33 @@ _BOOL_WORDS = {"AND", "OR", "NOT"}
 _TOKEN_RE = re.compile(
     r"""
       "(?P<phrase>[^"]*)"        # "quoted phrase"
-    | /(?P<prox>s|p|\d+)         # proximity: /s /p /N
+    | /(?P<prox>s|p|\d+)(?=\s|\)|$)  # proximity: /s /p /N
     | (?P<amp>&)
     | (?P<pipe>\|)
     | (?P<pct>%)
-    | (?P<word>[^\s&|%/"]+)      # a bare word
+    | (?P<word>[^\s&|%/"]+)     # a bare word (may carry leading/trailing grouping parens)
     """,
     re.X | re.I,
 )
 
 
 def _word_to_fts(w: str) -> str:
-    """West reporter truncation ! → FTS5 prefix *; drop unsupported bare wildcards."""
+    """West reporter truncation ! -> FTS5 prefix *; quote non-barewords safely."""
     w = w.replace("!", "*")
-    # FTS5 only supports a trailing prefix '*'; collapse any others and a lone '*'.
     w = re.sub(r"\*+", "*", w)
     if w == "*":
         return ""
-    # A '*' only has meaning at the end in FTS5.
     if "*" in w and not w.endswith("*"):
         w = w.replace("*", "")
-    return w
-
+    if not w:
+        return ""
+    if _FTS_BAREWORD.fullmatch(w):
+        return w
+    star = w.endswith("*") and len(w) > 1
+    body = w[:-1] if star else w
+    if not body:
+        return ""
+    return '"' + body.replace('"', '""') + '"' + ("*" if star else "")
 
 # --- Plain search text → a valid FTS5 MATCH expression ------------------------------
 
@@ -125,78 +130,309 @@ def fts_query_quoted(query: str) -> str:
     return " ".join('"' + w.replace('"', '""') + '"' for w in words)
 
 
+MAX_PROX_EXPANSION = 16
+
+
+def _tokenize_boolean(query: str) -> tuple[list[tuple[str, object]], bool, bool]:
+    """Tokenize a terms-and-connectors query into typed tokens.
+
+    Tracks literal /s and /p usage separately from explicit numeric /20 or /50
+    so numeric proximity operators are not mislabeled as sentence/paragraph
+    approximations.
+    """
+    raw: list[tuple[str, object]] = []
+    has_s = False
+    has_p = False
+    for m in _TOKEN_RE.finditer(query or ""):
+        if m.group("phrase") is not None:
+            phrase = m.group("phrase").strip()
+            if phrase:
+                raw.append(("term", '"' + phrase.replace('"', '""') + '"'))
+        elif m.group("prox") is not None:
+            p = m.group("prox").lower()
+            if p == "s":
+                has_s = True
+                raw.append(("prox", (PROX_S, "s")))
+            elif p == "p":
+                has_p = True
+                raw.append(("prox", (PROX_P, "p")))
+            else:
+                raw.append(("prox", (int(p), "n")))
+        elif m.group("amp"):
+            raw.append(("op", "AND"))
+        elif m.group("pipe"):
+            raw.append(("op", "OR"))
+        elif m.group("pct"):
+            raw.append(("op", "NOT"))
+        else:
+            w = m.group("word")
+            # Split grouping parens at token edges while preserving internal
+            # subdivision parens like "4(b)" or "28-32-46(1)".
+            lead = len(w) - len(w.lstrip("("))
+            w = w[lead:]
+            trail = 0
+            while w.endswith(")") and w.count(")") > w.count("("):
+                w, trail = w[:-1], trail + 1
+            for _ in range(lead):
+                raw.append(("lparen", "("))
+            if w:
+                if w.upper() in _BOOL_WORDS:
+                    raw.append(("op", w.upper()))
+                else:
+                    fts = _word_to_fts(w)
+                    if fts:
+                        raw.append(("term", fts))
+            for _ in range(trail):
+                raw.append(("rparen", ")"))
+
+    # Drop unbalanced parentheses so the parser always sees balanced groups.
+    depth = 0
+    balanced = True
+    for kind, _ in raw:
+        if kind == "lparen":
+            depth += 1
+        elif kind == "rparen":
+            depth -= 1
+            if depth < 0:
+                balanced = False
+                break
+    if not balanced or depth != 0:
+        raw = [tok for tok in raw if tok[0] not in ("lparen", "rparen")]
+
+    return raw, has_s, has_p
+
+
+def _ast_prox_combine(left: tuple, right: tuple, k: int, notes: list[str]) -> tuple:
+    """Combine two AST nodes with a proximity distance k without ever nesting
+    parentheses or operators inside FTS5 NEAR(...).
+    """
+    if left[0] == "or" or right[0] == "or":
+        l_alts = left[1] if left[0] == "or" else [left]
+        r_alts = right[1] if right[0] == "or" else [right]
+        if len(l_alts) * len(r_alts) <= MAX_PROX_EXPANSION:
+            branches = [_ast_prox_combine(a, b, k, notes) for a in l_alts for b in r_alts]
+            return ("or", branches)
+        note = (
+            f"proximity expansion exceeded {MAX_PROX_EXPANSION} clauses; "
+            f"relaxed /{k} across OR-group to AND"
+        )
+        if note not in notes:
+            notes.append(note)
+        return ("and", [left, right])
+
+    if left[0] == "not":
+        return ("not", _ast_prox_combine(left[1], right, k, notes), left[2])
+    if right[0] == "not":
+        return ("not", _ast_prox_combine(left, right[1], k, notes), right[2])
+
+    if left[0] == "and":
+        return ("and", [_ast_prox_combine(child, right, k, notes) for child in left[1]])
+    if right[0] == "and":
+        return ("and", [_ast_prox_combine(left, child, k, notes) for child in right[1]])
+
+    terms: list[str] = []
+    inner_nears: list[tuple] = []
+    for side in (left, right):
+        if side[0] == "term":
+            terms.append(side[1])
+        elif side[0] == "near":
+            terms.extend(side[1])
+            inner_nears.append(side)
+
+    outer = ("near", tuple(terms), k)
+    tighter = [n for n in inner_nears if n[2] < k]
+    if tighter:
+        return ("and", [*tighter, outer])
+    return outer
+
+
+def _render_ast(node: tuple) -> str:
+    kind = node[0]
+    if kind == "term":
+        return node[1]
+    if kind == "near":
+        terms, k = node[1], node[2]
+        return f"NEAR({' '.join(terms)}, {k})"
+    if kind == "and":
+        parts = []
+        for c in node[1]:
+            s = _render_ast(c)
+            parts.append(f"({s})" if c[0] in ("or", "not") else s)
+        return " AND ".join(parts)
+    if kind == "or":
+        parts = []
+        for c in node[1]:
+            s = _render_ast(c)
+            parts.append(f"({s})" if c[0] in ("and", "not") else s)
+        return " OR ".join(parts)
+    if kind == "not":
+        l_s = _render_ast(node[1])
+        r_s = _render_ast(node[2])
+        if node[1][0] == "or":
+            l_s = f"({l_s})"
+        if node[2][0] in ("and", "or", "not"):
+            r_s = f"({r_s})"
+        return f"{l_s} NOT {r_s}"
+    return ""
+
+
 def translate_boolean(query: str) -> tuple[str, list[str]]:
     """Translate a terms-and-connectors query to an FTS5 MATCH expression.
 
-    Supported: ``&`` (AND), ``|`` / ``OR`` (OR), ``%`` / ``NOT`` (BUT NOT),
-    ``/N`` (within N tokens → NEAR/N), ``/s`` (same sentence ≈ NEAR/20),
-    ``/p`` (same paragraph ≈ NEAR/50), ``!`` truncation (→ prefix ``*``), and
-    ``"quoted phrases"``. Returns ``(fts_query, notes)``.
+    Connectors: ``|`` or ``OR`` (or); ``/N`` (within N words, N a number);
+    ``/s`` (same sentence, approximated as within 20 words); ``/p`` (same
+    paragraph, approximated as within 50 words); ``&`` or ``AND`` (and);
+    ``%`` or ``NOT`` (but not); ``!`` truncation (-> prefix ``*``);
+    ``"quoted phrases"``; and parentheses.
+
+    Binding follows Westlaw's processing order, tightest first:
+    ``|``, then ``/N``, then ``/s``, then ``/p``, then ``&``, then ``%``.
+    So ``a | b /5 c`` means ``(a | b) /5 c``, ``a /s b /3 c`` means
+    ``a /s (b /3 c)``, and ``a & b % c`` means ``(a & b) % c``. Parentheses
+    override the order. Connectors of the same tier group left to right.
+
+    One departure from Westlaw: terms side by side with no connector are
+    joined by AND, not OR as Westlaw reads a bare space, and that join binds
+    tightest of all. So ``pro se | self-represented`` is
+    ``(pro AND se) | self-represented`` and ``lacks authority /s statute`` is
+    ``(lacks AND authority) /s statute``. Quote a phrase to require the
+    words in order. ``+N``/``+s``/``+p`` (ordered
+    proximity) are not supported: FTS5 NEAR is unordered.
+
+    Proximity over a group is expanded into flat FTS5 NEAR clauses, since
+    FTS5 accepts only terms inside NEAR(...): ``(a | b) /5 c`` becomes
+    ``NEAR(a c, 5) OR NEAR(b c, 5)``. Returns (fts_query, notes).
     """
     notes: list[str] = []
-    items: list[tuple[str, object]] = []  # (kind, value) ; prox value is int K
-    for m in _TOKEN_RE.finditer(query):
-        if m.group("phrase") is not None:
-            items.append(("term", f'"{m.group("phrase").strip()}"'))
-        elif m.group("prox") is not None:
-            p = m.group("prox").lower()
-            k = PROX_S if p == "s" else PROX_P if p == "p" else int(p)
-            items.append(("prox", k))
-        elif m.group("amp"):
-            items.append(("op", "AND"))
-        elif m.group("pipe"):
-            items.append(("op", "OR"))
-        elif m.group("pct"):
-            items.append(("op", "NOT"))
-        else:
-            w = m.group("word")
-            if w.upper() in _BOOL_WORDS:
-                items.append(("op", w.upper()))
-            else:
-                fts = _word_to_fts(w)
-                if fts:
-                    items.append(("term", fts))
+    tokens, has_s, has_p = _tokenize_boolean(query)
+    if not tokens:
+        return "", notes
 
-    has_prox = any(k == "prox" for k, _ in items)
-    has_s = False
-    has_p = False
-    for k, v in items:
-        if k == "prox" and v == PROX_S:
-            has_s = True
-        if k == "prox" and v == PROX_P:
-            has_p = True
+    pos = 0
+    n = len(tokens)
 
-    out: list[str] = []
-    i = 0
-    while i < len(items):
-        kind, val = items[i]
-        if kind == "term":
-            run_terms = [val]
-            run_k: list[int] = []
-            j = i + 1
-            while (j + 1 < len(items) and items[j][0] == "prox"
-                   and items[j + 1][0] == "term"):
-                run_k.append(items[j][1])  # type: ignore[arg-type]
-                run_terms.append(items[j + 1][1])
-                j += 2
-            if len(run_terms) > 1:
-                out.append(f"NEAR({' '.join(run_terms)}, {max(run_k)})")
-                i = j
-            else:
-                out.append(val)
-                i += 1
-        elif kind == "op":
-            out.append(val)
-            i += 1
-        else:  # stray proximity op without two operands
-            i += 1
+    def peek() -> tuple[str, object] | None:
+        return tokens[pos] if pos < n else None
 
+    def is_op(tok, name: str) -> bool:
+        return tok is not None and tok[0] == "op" and tok[1] == name
+
+    def is_prox(tok, tier: str) -> bool:
+        return tok is not None and tok[0] == "prox" and tok[1][1] == tier  # type: ignore[index]
+
+    def parse_not() -> tuple | None:
+        # loosest: % / NOT. Leading NOTs with no left side are dropped.
+        nonlocal pos
+        while is_op(peek(), "NOT"):
+            pos += 1
+        left = parse_and()
+        if left is None:
+            return None
+        while is_op(peek(), "NOT"):
+            pos += 1
+            right = parse_and()
+            if right is not None:
+                left = ("not", left, right)
+        return left
+
+    def parse_and() -> tuple | None:
+        # & / AND. (Operands side by side are joined in parse_juxt; the
+        # term/lparen branch below only catches what is left after a group.)
+        nonlocal pos
+        left = parse_prox("p")
+        if left is None:
+            return None
+        parts = [left]
+        while True:
+            tok = peek()
+            if tok is None or tok[0] == "rparen" or is_op(tok, "NOT"):
+                break
+            if is_op(tok, "AND"):
+                pos += 1
+                right = parse_prox("p")
+            elif tok[0] in ("term", "lparen"):
+                right = parse_prox("p")
+            else:  # a stray connector with no left operand here: skip it
+                pos += 1
+                continue
+            if right is not None:
+                parts.append(right)
+        return parts[0] if len(parts) == 1 else ("and", parts)
+
+    _NEXT_TIER = {"p": "s", "s": "n"}
+
+    def parse_prox(tier: str) -> tuple | None:
+        # /p binds looser than /s, which binds looser than /N.
+        nonlocal pos
+        sub_parse = (lambda: parse_prox(_NEXT_TIER[tier])) if tier in _NEXT_TIER else parse_or
+        left = sub_parse()
+        if left is None:
+            return None
+        while is_prox(peek(), tier):
+            k = int(tokens[pos][1][0])  # type: ignore[index]
+            pos += 1
+            right = sub_parse()
+            if right is not None:
+                left = _ast_prox_combine(left, right, k, notes)
+        return left
+
+    def parse_or() -> tuple | None:
+        # tightest connector: | / OR
+        nonlocal pos
+        left = parse_juxt()
+        if left is None:
+            return None
+        alts = [left]
+        while is_op(peek(), "OR"):
+            pos += 1
+            right = parse_juxt()
+            if right is not None:
+                alts.append(right)
+        return alts[0] if len(alts) == 1 else ("or", alts)
+
+    def parse_juxt() -> tuple | None:
+        # operands side by side with no connector: AND, binding tightest
+        left = parse_primary()
+        if left is None:
+            return None
+        parts = [left]
+        while peek() is not None and peek()[0] in ("term", "lparen"):
+            right = parse_primary()
+            if right is None:
+                break
+            parts.append(right)
+        return parts[0] if len(parts) == 1 else ("and", parts)
+
+    def parse_primary() -> tuple | None:
+        nonlocal pos
+        while pos < n:
+            tok = tokens[pos]
+            if tok[0] == "term":
+                pos += 1
+                return ("term", tok[1])
+            if tok[0] == "lparen":
+                pos += 1
+                inner = parse_not()
+                if pos < n and tokens[pos][0] == "rparen":
+                    pos += 1
+                if inner is not None:
+                    return inner
+                continue
+            if tok[0] == "rparen":
+                return None
+            if tok[0] == "prox" or is_op(tok, "AND") or is_op(tok, "NOT"):
+                return None  # belongs to a looser tier; let it see the connector
+            pos += 1  # stray OR with no left operand
+        return None
+
+    ast = parse_not()
     if has_s:
         notes.append(f"/s approximated as NEAR/{PROX_S} (no true sentence unit)")
     if has_p:
         notes.append(f"/p approximated as NEAR/{PROX_P} (no true paragraph unit)")
-    return " ".join(out).strip(), notes
-
+    if ast is None:
+        return "", notes
+    return _render_ast(ast).strip(), notes
 
 # --- statutory / court-rule authority normalization ------------------------
 
@@ -265,6 +501,7 @@ _RULE_NUM_RE = re.compile(r"\b(\d+(?:[.-]\d+)*[A-Za-z]?)\b")
 # cites the citator can act on. Foreign cites can't be checked here anyway.
 _CASE_CITE_RES = [
     re.compile(r"\b\d{4}\s+ND\s+\d+\b"),                       # neutral / synthetic
+    re.compile(r"\b\d{4}\s+N\.?\s?D\.?\s+App\.?\s+\d+\b"),    # Court of Appeals neutral
     re.compile(r"\b\d+\s+N\.\s?W\.\s?(?:2d|3d)?\s+\d+\b"),     # N.W. / N.W.2d / N.W.3d
     re.compile(r"\b\d+\s+N\.\s?D\.\s+\d+\b"),                  # official N.D. Reports
 ]
@@ -274,6 +511,9 @@ def normalize_cite_string(cite: str) -> str:
     """Collapse whitespace and edition spacing so a draft cite matches the DB
     form ('N.W. 2d' → 'N.W.2d', '2013  ND 169' → '2013 ND 169')."""
     c = re.sub(r"\s+", " ", cite.strip())
+    m = re.fullmatch(r"(\d{4}) N\.? ?D\.? App\.? (\d+)", c)
+    if m:
+        return f"{m.group(1)} ND App {m.group(2)}"
     # The older opinions space the reporter abbreviation ("4 N. D. 1",
     # "58 N. W. 454"); the DB form is unspaced. Found by the 2026-11-07
     # check_draft self-sweep: 3,186 distinct cites / 10,954 sites failed to

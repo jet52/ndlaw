@@ -719,6 +719,22 @@ def _build_quote_regex(needle: str) -> str:
     return "".join(parts)
 
 
+_LETTER = r"[^\W\d_]"
+
+
+def _whole_words(pattern: str, needle: str) -> str:
+    """``pattern`` held to word boundaries where ``needle`` begins or ends in a
+    letter. Without this "constitutional failure" verified as a verbatim quote
+    of an opinion that says "unconstitutional failure". Letters only: a star
+    page or footnote number run onto a word does not break a match."""
+    needle = needle.strip()
+    if needle and re.match(_LETTER, needle[0]):
+        pattern = rf"(?<!{_LETTER})" + pattern
+    if needle and re.match(_LETTER, needle[-1]):
+        pattern += rf"(?!{_LETTER})"
+    return pattern
+
+
 def _norm_words(s: str) -> list[str]:
     s = s.translate(str.maketrans({
         "‘": "'", "’": "'", "ʼ": "'",
@@ -773,6 +789,11 @@ _GAP, _CASE = "\ue000", "\ue001"   # private-use placeholders, never in text
 # and still bounded, so two literal fragments from different parts of an
 # opinion are not joined into one "quotation".
 _MAX_OMISSION = 2500
+# An ellipsis standing for a few words that include a negation reverses the
+# sentence ("shall . . . use" for "shall not use"). Over a longer omission a
+# "not" is ordinary, so only a short one is reported.
+_SHORT_OMISSION_WORDS = 8
+_NEGATION = re.compile(r"\b(?:not|no|never|neither|nor|without|cannot|unless|except)\b|n['’]t\b", re.I)
 
 
 def _alteration_regex(quote: str) -> tuple[str, list[str]] | None:
@@ -793,13 +814,13 @@ def _alteration_regex(quote: str) -> tuple[str, list[str]] | None:
     q = _ELLIPSIS.sub(_GAP, trimmed)
     if not kinds or len(re.findall(r"[A-Za-z]{2,}", q)) < 3:
         return None
-    pattern = _build_quote_regex(q)
+    pattern = _whole_words(_build_quote_regex(q), q.replace(_CASE, ""))
     pattern = re.sub(
         _CASE + r"([A-Za-z])",
         lambda m: (f"(?:\\[[{m.group(1).upper()}{m.group(1).lower()}]\\]"
                    f"|[{m.group(1).upper()}{m.group(1).lower()}])"),
         pattern)
-    pattern = pattern.replace(_GAP, rf"\s*[\s\S]{{0,{_MAX_OMISSION}}}?\s*")
+    pattern = pattern.replace(_GAP, rf"\s*([\s\S]{{0,{_MAX_OMISSION}}}?)\s*")
     return pattern, kinds
 
 
@@ -848,13 +869,28 @@ def _tolerant_match(text: str, quote: str, struct: dict) -> dict | None:
         if m:
             note = ("Matches the opinion with the writer's marked alterations: "
                     + " and ".join(kinds) + ".")
+            extra = {}
+            dropped = [g.strip() for g in m.groups()
+                       if g and len(g.split()) <= _SHORT_OMISSION_WORDS
+                       and _NEGATION.search(g)]
+            if dropped:
+                extra["omits_negation"] = dropped
+                note += (" The ellipsis stands for words that include a negation ("
+                         + "; ".join(repr(d) for d in dropped)
+                         + "): check that the omission does not change the meaning.")
             return result(idx[m.start()], idx[m.end()], alterations=kinds,
-                          note=note)
+                          note=note, **extra)
 
     squeezed, sidx = _squeeze_view(view)
     needle = "".join(clean.split())
     if len(needle) >= 12:
-        m = re.search(_build_quote_regex(needle), squeezed)
+        # spacing is gone here, so the word boundary is tested on the view: the
+        # match may not begin or end inside a longer word there
+        def whole(m):
+            a, b = sidx[m.start()], sidx[m.end() - 1] + 1
+            return not ((view[a].isalpha() and a > 0 and view[a - 1].isalpha())
+                        or (view[b - 1].isalpha() and b < len(view) and view[b].isalpha()))
+        m = next(filter(whole, re.finditer(_build_quote_regex(needle), squeezed)), None)
         if m:
             start, end = idx[sidx[m.start()]], idx[sidx[m.end() - 1]] + 1
             return result(
@@ -865,7 +901,28 @@ def _tolerant_match(text: str, quote: str, struct: dict) -> dict | None:
     return None
 
 
+# American usage puts the writer's own comma or period inside the closing
+# quotation mark, whatever the source has there.
+_WRITERS_STOP = re.compile(r"(?<=[^\W_])[,.]$")
+
+
 def locate_quote(text: str, quote: str, cite_rows=None) -> dict:
+    """``_locate_quote``, forgiving a comma or period the writer's own sentence
+    put inside the closing quotation mark. Tried only when the quotation as
+    written is not found; ``terminal_punctuation`` marks a match made so."""
+    res = _locate_quote(text, quote, cite_rows)
+    if res.get("found") or not _WRITERS_STOP.search(quote.strip()):
+        return res
+    bare = _locate_quote(text, quote.strip()[:-1], cite_rows)
+    if not bare.get("found"):
+        return res
+    bare["terminal_punctuation"] = quote.strip()[-1]
+    bare["note"] = " ".join(filter(None, [
+        bare.get("note"), "The closing punctuation is the writer's, not the opinion's."]))
+    return bare
+
+
+def _locate_quote(text: str, quote: str, cite_rows=None) -> dict:
     """Locate ``quote`` within ``text``.
 
     Returns a dict with at least ``found`` and ``verbatim``. When matched
@@ -897,7 +954,8 @@ def locate_quote(text: str, quote: str, cite_rows=None) -> dict:
     struct = footnote_structure(text)
     struct["bands"] = star_bands(cite_rows)
     # the quote itself may carry italics asterisks copied from a rendering
-    pattern = _build_quote_regex(_NOTATION.sub("", quote) or quote)
+    needle = _NOTATION.sub("", quote) or quote
+    pattern = _whole_words(_build_quote_regex(needle), needle)
 
     m = re.search(pattern, text)
     if m:
@@ -1024,15 +1082,216 @@ def _fuzzy(text: str, quote: str, struct: dict | None = None,
     return res
 
 
+_NEGATING_PREFIX = re.compile(r"(?:un|in|im|il|ir|non|dis|mis)")
+
+
 def _ocr_artifact_only(quote: str, closest: str) -> bool:
-    """True when ``quote`` and ``closest`` differ only by a tiny char-level edit
-    (an OCR substitution like ti↔cl or a soft-hyphen break), not a real word
-    change. Normalizes typography, hyphenation, and whitespace first."""
-    def norm(s):
-        s = "".join(_norm_words(s))            # strip whitespace, fold quotes/dashes
-        return s.replace("-", "").lower()      # drop hyphens (soft line breaks)
-    a, b = norm(quote), norm(closest)
-    if not a or not b:
-        return False
-    r = difflib.SequenceMatcher(None, a, b).ratio()
-    return r >= 0.94
+    """True when ``quote`` and ``closest`` differ only as an OCR slip makes them
+    differ: the same words in the same order, with one or two characters
+    misread inside a long word (ti -> cl), or a word broken by a stray space or
+    hyphen.
+
+    A word added, dropped or replaced is never one. The old test compared the
+    two passages as character strings and passed anything 94% alike, so a
+    quotation that dropped "not" from a long sentence was explained away as a
+    scanning error. A change of digits, or of a negating prefix, is not one
+    either."""
+    def norm(words):
+        return "".join(words).replace("-", "").lower()
+    a, b = _norm_words(quote), _norm_words(closest)
+    changed = False
+    for op, i1, i2, j1, j2 in difflib.SequenceMatcher(
+            None, [norm([w]) for w in a], [norm([w]) for w in b], autojunk=False).get_opcodes():
+        if op == "equal":
+            continue
+        x, y = norm(a[i1:i2]), norm(b[j1:j2])
+        if x == y:                      # only a space or a hyphen moved
+            changed = True
+            continue
+        x, y = x.strip(".,;:'\""), y.strip(".,;:'\"")
+        if (op != "replace" or i2 - i1 != j2 - j1 or i2 - i1 > 2
+                or min(len(x), len(y)) < 5 or abs(len(x) - len(y)) > 1
+                or re.sub(r"\D", "", x) != re.sub(r"\D", "", y)):
+            return False
+        edits = sum(max(q2 - q1, r2 - r1) for t, q1, q2, r1, r2 in
+                    difflib.SequenceMatcher(None, x, y, autojunk=False).get_opcodes()
+                    if t != "equal")
+        if edits > 2 or bool(_NEGATING_PREFIX.match(x)) != bool(_NEGATING_PREFIX.match(y)):
+            return False
+        changed = True
+    return changed
+
+
+# --- range reads & separate-writing attribution (Item 2) ---------------------
+
+_RANGE_DASH_RE = re.compile(r"[\-\u2013\u2014]")
+_PINPOINT_PARA_RE = re.compile(r"(?:¶\s*|\bpara\.?\s*)(\d+)", re.I)
+_PER_CURIAM_LINE_RE = re.compile(r"(?m)^ *Per Curiam\.?\s*$")
+
+
+def parse_range_spec(
+    spec: str, *, allow_para_symbol: bool = False, allow_star: bool = False
+) -> tuple[int, int] | None:
+    """Parse a single number or inclusive range like '17-23', '17', '¶17-¶23', '240-245'."""
+    if not isinstance(spec, str):
+        return None
+    # Models sometimes send the range still in its quotation marks ('"16-18"'): Sonnet did,
+    # twice, in the 2026-12-19 eval. Strip any surrounding quotes, straight or curly.
+    s = spec.strip().strip("\"'\u201c\u201d\u2018\u2019").strip()
+    if not s:
+        return None
+    if allow_para_symbol:
+        s = re.sub(r"¶+", "", s)
+    if allow_star:
+        s = s.replace("*", "")
+    s = s.strip()
+    parts = [p.strip() for p in _RANGE_DASH_RE.split(s)]
+    if len(parts) == 1:
+        if not parts[0].isdigit():
+            return None
+        n = int(parts[0])
+        return (n, n) if n >= 1 else None
+    if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+        a, b = int(parts[0]), int(parts[1])
+        if a >= 1 and b >= a:
+            return (a, b)
+    return None
+
+
+def extract_paragraph_range(
+    text: str, start_para: int, end_para: int, cap: int = 50000
+) -> dict:
+    """Extract inclusive paragraph range [¶start_para]..[¶end_para] from opinion text."""
+    markers = paragraph_markers(text)
+    if not markers:
+        return {
+            "error": (
+                "No paragraph markers in this opinion (typical of pre-1997 text); "
+                "use star_pages or offset/limit instead."
+            ),
+        }
+    indices = [i for i, (num, _pos) in enumerate(markers) if start_para <= num <= end_para]
+    if not indices:
+        nums = [num for num, _ in markers]
+        return {
+            "error": f"Paragraph range ¶{start_para}-¶{end_para} not found.",
+            "available_range": [min(nums), max(nums)],
+        }
+    first_i, last_i = indices[0], indices[-1]
+    start_pos = markers[first_i][1]
+    end_pos = markers[last_i + 1][1] if last_i + 1 < len(markers) else len(text)
+    chunk = text[start_pos:end_pos].strip()
+    truncated = len(chunk) > cap
+    if truncated:
+        chunk = chunk[:cap]
+    return {
+        "text": chunk,
+        "start_offset": start_pos,
+        "paragraphs_returned": [markers[i][0] for i in indices],
+        "truncated": truncated,
+    }
+
+
+def extract_star_page_range(
+    text: str, start_page: int, end_page: int, cap: int = 50000
+) -> dict:
+    """Extract inclusive star-page range [*start_page]..[*end_page] (or [**...])."""
+    for series, pat in ((1, _STAR_PAGE), (2, _STAR_PAGE2)):
+        markers = [(int(m.group(1)), m.start()) for m in pat.finditer(text)]
+        if not markers:
+            continue
+        indices = [i for i, (pg, _pos) in enumerate(markers) if start_page <= pg <= end_page]
+        if indices:
+            first_i, last_i = indices[0], indices[-1]
+            start_pos = markers[first_i][1]
+            end_pos = markers[last_i + 1][1] if last_i + 1 < len(markers) else len(text)
+            chunk = text[start_pos:end_pos].strip()
+            truncated = len(chunk) > cap
+            if truncated:
+                chunk = chunk[:cap]
+            return {
+                "text": chunk,
+                "start_offset": start_pos,
+                "star_pages_returned": [markers[i][0] for i in indices],
+                "series": series,
+                "truncated": truncated,
+            }
+
+    s1 = [int(m.group(1)) for m in _STAR_PAGE.finditer(text)]
+    s2 = [int(m.group(1)) for m in _STAR_PAGE2.finditer(text)]
+    if not s1 and not s2:
+        return {
+            "error": "No star-page markers ([*NNN]) in this opinion; use paragraphs or offset/limit instead.",
+        }
+    avail = {}
+    if s1:
+        avail["series_1"] = [min(s1), max(s1)]
+    if s2:
+        avail["series_2"] = [min(s2), max(s2)]
+    return {
+        "error": f"Star-page range *{start_page}-*{end_page} not found.",
+        "available_star_pages": avail,
+    }
+
+
+def extract_pinpoint_paragraph(query: str) -> int | None:
+    """Extract a pinpoint paragraph number (e.g. '¶ 18', '¶18', 'para. 18') from a citation query."""
+    if not query:
+        return None
+    m = _PINPOINT_PARA_RE.search(query)
+    if not m:
+        return None
+    n = int(m.group(1))
+    return n if n >= 1 else None
+
+
+def attribute_writing(text: str, offset: int) -> dict:
+    """Determine which writing (majority, concurrence, dissent, etc.) contains offset.
+
+    Reuses _WRITING_SEP (built from WRITING_SEP_PAT). Never guesses:
+    returns kind="unknown" whenever no unambiguous writing boundary
+    precedes offset or a subsequent bare byline omits its role.
+    """
+    if offset < 0 or offset > len(text):
+        return {"kind": "unknown", "author": None}
+
+    seps = list(_WRITING_SEP.finditer(text))
+    prev_idx = None
+    for i, m in enumerate(seps):
+        if m.start() <= offset:
+            prev_idx = i
+        else:
+            break
+
+    if prev_idx is None:
+        if _PER_CURIAM_LINE_RE.search(text[:offset]):
+            return {"kind": "majority", "author": "Per Curiam"}
+        return {"kind": "unknown", "author": None}
+
+    line = seps[prev_idx].group(0).strip()
+    line = re.sub(r"^\[\*\d+\]\s+", "", line)
+    if "," not in line:
+        return {"kind": "unknown", "author": None}
+    author, tail = line.split(",", 1)
+    author = author.strip()
+    low = tail.lower()
+
+    has_concur = "concur" in low
+    has_dissent = "dissent" in low
+    if has_concur and has_dissent:
+        kind = "concurring_in_part_dissenting_in_part"
+    elif has_dissent:
+        kind = "dissent"
+    elif has_concur:
+        kind = "concurrence"
+    elif "writing separately" in low:
+        kind = "separate"
+    elif "on petition for rehearing" in low:
+        kind = "rehearing"
+    elif prev_idx == 0:
+        kind = "majority"
+    else:
+        # Subsequent bare author line without an explicit role word — never guess.
+        kind = "unknown"
+
+    return {"kind": kind, "author": author or None}

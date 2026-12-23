@@ -8,6 +8,111 @@ repository is the serve-only runtime and its deployment/auto-update tooling.
 Per-release database corrections are summarized in the corresponding GitHub
 Release notes. This repository does not carry the development-correction history.
 
+## v4.6.0 — 2026-12-23
+
+**Opinions through 2026 ND 239.** Twelve opinions filed December 23, 2026
+(2026 ND 228–239) bring the corpus to 20,189, with 128,001 citation links
+between them. Two opinions carry the Court's later corrections: 2025 ND 116 is
+now the text as corrected through August 28, 2025, in which most paragraph
+numbers are one lower than in the first version, and 2026 ND 166 has the pages
+corrected December 17, 2026.
+
+**Changed defaults: shorter answers.** `search_opinions` and
+`get_authority_history` now return a compact form unless asked otherwise. A
+search hit has the name, date, author, citations, disposition and a short
+snippet; a provision's history lists its 25 latest amendments and omits
+excerpts of its versions. Pass `compact=False` for the earlier form.
+`get_notes_of_decisions` is full by default and takes `compact=True`. An answer
+from any of the three that passes 45,000 bytes is cut and says so.
+
+**More of what an opinion cites.** The list of authorities each opinion cites
+(its `/cited` page) now includes about 7,800 more citations to cases from other
+states, chiefly in the *Minnesota*, *Montana* and *Wisconsin Reports* and the
+reporters of the intermediate appellate courts, and to unreported cases by
+Westlaw or Lexis number. A parallel citation to one of those reporters now sits
+in one entry with the rest of its citation. Also new are 441 citations to
+federal Public Laws and the Statutes at Large, listed under Statutes, and 29 to
+the *Federal Register*. Attorney General opinions gain 362 citations and
+Judicial Ethics Advisory Committee opinions 13. This change neither adds nor
+removes a link between North Dakota opinions.
+
+**Answers that looked clean and were not.** Several checks could miss a problem
+and say nothing. The citator now reads every place an opinion cites a case, under
+any of its parallel citations, and catches overrulings it used to miss; edges it
+cannot read are reported as not read. `check_draft` no longer matches a quotation
+in the middle of a word or excuses a dropped "not" as a scanning error; it reads
+every section in a series, en dashes, and Court of Appeals citations; it flags a
+paragraph number past the end of the opinion and text not yet in force; and it
+names a repealed chapter as repealed instead of calling it a typo. Dates are
+validated: an unreadable date is an error, not a silent answer for the wrong
+day. A reporter page shared by two opinions now lists both.
+
+**The same citation gets the same answer.** The lookup, the draft check, corpus
+reports and the web's citation box read citations separately and could disagree;
+they now share one reading. `check_draft` accepts Code of Judicial Conduct rules
+(it called Rule 2.11 a typo) and checks a quotation against that rule's own text.
+The web finds `N.D. Cent. Code`, `section 1-02-05, N.D.C.C.` and pattern jury
+instructions. Reports can name a chapter. `lookup_authority`, given a case or an
+Attorney General or ethics opinion, names the tool that has it.
+
+**What the draft check did not check.** `check_draft` now lists every citation
+it saw and did not verify, by kind: federal cases, statutes and rules, other
+states' authority, and North Dakota forms it does not test (session laws, jury
+instructions, Attorney General and ethics opinions, earlier codes), these with
+the tool that will answer for them. The list is under
+`unchecked.citations_seen_not_checked`, with a count in the summary. Before
+this, a draft resting on a United States Supreme Court case came back without a
+word about it.
+
+**Reading by paragraph.** `get_pinpoint` takes a range of up to 20 paragraphs
+("16-18") and gives each with its text. `get_opinion_text` takes a range of
+paragraphs, or of star pages in an older opinion, up to 50,000 characters. `get_pinpoint`,
+`verify_quotation` and `verify_citation` name the writing a paragraph belongs to,
+so that a dissent is not quoted as the Court.
+
+**Terms and connectors.** `search_boolean` now binds connectors in Westlaw's
+order, tightest first: `|`, `/N`, `/s`, `/p`, `&`, `%`. A query such as
+`"28-20-13" | "47-18-01" /p homestead` finds either section near the word, where
+before the first stood alone. Alternatives in parentheses beside a proximity
+connector work. A query the engine cannot run is tried again as plain words, and
+the answer says so.
+
+**Who wrote it, and who joined.** The author field of 721 opinions before 1997
+named the wrong judge, or named one for a per curiam opinion; most errors came
+from an early import. Each now follows the heading of the opinion. About 450
+lists of the judges who sat are cleaned of stray words and of justices who took
+no part, and about 200 voting records are corrected. A search by author or judge
+in those years will return different results. Four opinions whose lead drew less
+than a majority, in whole or in part, are now marked: 42 N.D. 68, 43 N.D. 135,
+45 N.D. 503, and 507 N.W.2d 527. The voting records before 1997 are not finished.
+
+**From the Clerk's files.** The Clerk of the Supreme Court's scanned case files
+supplied docket numbers for 1,059 opinions of 1918–1926, and corrected the filing
+date of 70 opinions of 1891–1926 for which the *North Dakota Reports* print
+another date. The Clerk's filing stamp governs unless the judgment in the file
+contradicts it. The numbers this project assigns to opinions before 1997 have not
+been changed to match, so a few carry the wrong year for now. Five opinions of
+1921–1924 are repaired: three regain paragraphs of the syllabus, and 50 N.D. 25
+and 48 N.D. 894, stored from a poor scan, are corrected to the print.
+
+**Attorney General and ethics opinions.** Ten Attorney General opinions are new,
+2026-SO-31 to 2026-SO-40 (6,780 held). The 26 Judicial Ethics Advisory Committee
+opinions, which had shown one printed line to a paragraph, now read as
+paragraphs, with block quotations and footnotes set apart.
+
+**Reports on more kinds of citation.** `report_corpus_issue` now recognizes
+pattern jury instructions, Attorney General and ethics opinions, and session
+laws.
+
+**Captions and dates.** Forty captions from 2000 to 2019 return to their better
+form (*Interest of K.M.G.*, not "In re KMG"). Two opinions stored under
+January 1 have their true filing dates: 2022 ND 69 (April 1, 2022) and
+2025 ND 145 (August 28, 2025).
+
+**For those who run their own server.** The update scripts now run from a
+root-owned directory; run `deploy/install-root-scripts.sh` once and see
+`deploy/SETUP.md` § 8. A failed update puts back both code and databases.
+
 ## v4.5.0 — 2026-12-18
 
 **Opinions through 2026 ND 227.** No opinion was filed in the week since

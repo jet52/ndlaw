@@ -117,19 +117,22 @@ def context_window(text: str, idx: int, end: int,
     return re.sub(r"\s+", " ", text[start:stop]).strip()
 
 
+def _cite_pattern(cite_str: str) -> str:
+    """``cite_str`` with flexible whitespace, never inside a longer number:
+    '249 N.W.2d 92' is not found in '249 N.W.2d 921'."""
+    body = r"\s+".join(re.escape(p) for p in cite_str.split())
+    return rf"(?<!\d){body}(?!\d)"
+
+
 def citing_context(text: str, cite_str: str, before: int = 260, after: int = 220) -> dict:
     """Locate ``cite_str`` in a citing opinion and return surrounding context + ¶.
 
     Returns ``{found, paragraph, context}``; see ``context_window`` for the
     windowing rules. The context is always returned for human verification."""
-    idx = text.find(cite_str)
-    end = idx + len(cite_str)
-    if idx < 0:
-        pat = re.sub(r"\s+", r"\\s+", re.escape(cite_str))
-        m = re.search(pat, text)
-        if not m:
-            return {"found": False}
-        idx, end = m.start(), m.end()
+    m = re.search(_cite_pattern(cite_str), text) if cite_str.strip() else None
+    if not m:
+        return {"found": False}
+    idx, end = m.start(), m.end()
 
     return {"found": True, "paragraph": find_paragraph(text, idx),
             "context": context_window(text, idx, end, before, after)}
@@ -141,15 +144,27 @@ NEGATIVE = "possible negative — verify"
 DISTINGUISHED = "distinguished — verify"
 POSITIVE = "possible positive"
 NEUTRAL = "neutral"
+# The graph has the edge but the citation was not found in the stored text, so
+# no sentence was scanned. Reported as itself: "neutral" would say the passage
+# was read and carried no signal.
+NOT_READ = "not read — citation not located in the stored text"
 
 # Order for surfacing: negatives must never be truncated away below positives.
-SIGNAL_ORDER = {NEGATIVE: 0, DISTINGUISHED: 1, POSITIVE: 2, NEUTRAL: 3}
+SIGNAL_ORDER = {NEGATIVE: 0, DISTINGUISHED: 1, NOT_READ: 2, POSITIVE: 3, NEUTRAL: 4}
 
 _NEG_TERMS = (
     "overrul", "abrogat", "supersed", "disapprov", "repudiat",
     "receded from", "recede from", "declined to follow", "decline to follow",
     "no longer good law", "called into question", "we reject", "is not good law",
 )
+# A trial court's ruling on an objection, motion or demurrer is "overruled" in
+# the older opinions far more often than a case is; those are not treatment.
+_RULED_ON = (r"(?:demurrers?|objections?|motions?|exceptions?|contentions?|pleas?|"
+             r"assignments?|petitions?|challenges?)")
+_PROCEDURAL_OVERRULE = re.compile(
+    rf"\boverrul\w*\s+(?:[\w'’]+\s+){{0,4}}?{_RULED_ON}\b"
+    rf"|\b{_RULED_ON}\b[^.;]{{0,60}}?\b(?:is|was|were|be|been|being|are|and|properly|court)\s+"
+    r"(?:\w+\s+)?overrul\w*", re.I)
 _DIST_TERMS = ("distinguish",)
 _POS_TERMS = (
     "we follow", "reaffirm", "we adhere", "adhered to", "we agree with",
@@ -161,7 +176,7 @@ def classify_treatment(sentence: str) -> str:
 
     NOT authoritative — the citing sentence may use a treatment word about a
     different case, or quote another court. Always read the sentence."""
-    low = sentence.lower()
+    low = _PROCEDURAL_OVERRULE.sub(" ", sentence).lower().replace("supersedeas", " ")
     if any(t in low for t in _NEG_TERMS):
         return NEGATIVE
     if any(t in low for t in _DIST_TERMS):
@@ -169,3 +184,29 @@ def classify_treatment(sentence: str) -> str:
     if any(t in low for t in _POS_TERMS):
         return POSITIVE
     return NEUTRAL
+
+
+def strongest_context(text: str, cite_strs: list[str]) -> dict:
+    """The most telling passage in which ``text`` cites a case.
+
+    ``cite_strs`` are every string the case may be cited by. An opinion often
+    recites a case first and overrules it pages later (*State v. Herauf*,
+    2012 ND 151, ¶ 15 on *Gietzen* and *Friedt*), so every occurrence is read
+    and the strongest signal wins; among equals the first occurrence does.
+    Returns ``{signal, context, paragraph, mentions}``, with ``NOT_READ`` and
+    no context when none of the strings is in the text."""
+    pats = {_cite_pattern(c) for c in cite_strs if c and c.strip()}
+    spans = sorted({(m.start(), m.end()) for p in pats for m in re.finditer(p, text)})
+    best, mentions, last_end = None, 0, -1
+    for start, end in spans:
+        if start >= last_end:
+            mentions += 1
+        last_end = max(last_end, end)
+        context = context_window(text, start, end)
+        signal = classify_treatment(context)
+        if best is None or SIGNAL_ORDER[signal] < SIGNAL_ORDER[best[0]]:
+            best = (signal, context, start)
+    if best is None:
+        return {"signal": NOT_READ, "context": None, "paragraph": None, "mentions": 0}
+    return {"signal": best[0], "context": best[1],
+            "paragraph": find_paragraph(text, best[2]), "mentions": mentions}

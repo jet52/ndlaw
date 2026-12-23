@@ -20,12 +20,20 @@
 #   * all validated DBs are staged first, then swapped in one service stop/start,
 #     each keeping a .bak; a failed end-to-end health probe rolls ALL of them back.
 #
-#   deploy/update-db.sh             # pull latest, validate, swap
-#   deploy/update-db.sh --dry-run   # download + validate only, no swap
+#   update-db.sh             # pull latest, validate, swap
+#   update-db.sh --dry-run   # download + validate only, no swap
+#
+# Exit status: 0 swapped and healthy; 1 stopped BEFORE any swap (the running
+# service was not touched); 3 swapped, failed, and rolled back to the .bak files.
+#
+# Runs as root, from the root-owned copy deploy/install-root-scripts.sh makes.
+# Every file under the service user's directories is written AS that user: root
+# must not follow a path the service account could have replaced with a symlink.
 #
 # Overridable via env (defaults match deploy/SETUP.md's /srv/ndcourts layout):
-#   APP_HOME, DB_PATH, VENV, SERVICE, PORT, MIN_OPINIONS, REPO_BASE
-set -euo pipefail
+#   APP_HOME, DB_PATH, VENV, SERVICE, PORT, MIN_OPINIONS, REPO_BASE, PUBLIC_HOSTS
+set -Eeuo pipefail      # -E: the rollback trap below must fire inside as_run_user too
+. "$(dirname "$(readlink -f "$0")")/health-probe.sh"
 
 APP_HOME="${APP_HOME:-/srv/ndcourts}"
 DB_PATH="${DB_PATH:-$APP_HOME/opinions.db}"
@@ -115,6 +123,7 @@ else
 fi
 
 STAGE="$(mktemp -d "${TMPDIR:-/tmp}/ndlaw-db.XXXXXX")"
+chmod 755 "$STAGE"          # the service user copies out of it
 trap 'rm -rf "$STAGE"' EXIT
 cd "$STAGE"
 
@@ -124,9 +133,15 @@ for row in "${ROWS[@]}"; do
   IFS='|' read -r name dbfile sql floor required dest <<<"$row"
   zip="$dbfile.zip"; url="$REPO_BASE/$zip"
   say "fetch $name ($zip)"
-  if ! curl -fL --retry 3 -o "$zip" "$url" 2>/dev/null; then
-    [ "$required" = "1" ] && die "required asset missing: $url"
-    say "  $name not in release (skip; will retry next run)"; continue
+  # Only a 404 means "not in this release". Anything else is a failed download,
+  # and treating it as absence left new code on last week's copy of that corpus.
+  rc=0
+  code="$(curl -sL --retry 3 -o "$zip" -w '%{http_code}' "$url" 2>/dev/null)" || rc=$?
+  if [ "$rc" != 0 ] || [ "$code" != 200 ]; then
+    [ "$required" = "1" ] && die "required asset missing: $url (HTTP $code, curl $rc)"
+    [ "$rc" = 0 ] && [ "$code" = 404 ] || die "$name: download failed (HTTP $code, curl $rc)"
+    rm -f "$zip"
+    say "  $name not in release (skip)"; continue
   fi
   curl -fL --retry 3 -o "$zip.sha256" "$REPO_BASE/$zip.sha256" || die "$name: sha download failed"
   sha256sum -c "$zip.sha256" >/dev/null 2>&1 || die "$name: sha256 mismatch — download corrupt/truncated"
@@ -152,41 +167,52 @@ if [ "$DRY_RUN" = "1" ]; then
 fi
 
 # ---- Phase 2: stop service, swap all (keeping .bak), clean WAL ----
-say "stop service, swap"
-$SUDO systemctl stop "$SERVICE"
-declare -a BAK=()
+declare -a DONE=()          # dests whose swap has begun, for the rollback
+rollback() {
+  say "rolling back ${#DONE[@]} DB(s)"
+  $SUDO systemctl stop "$SERVICE" || true
+  local d
+  for d in ${DONE[@]+"${DONE[@]}"}; do
+    as_run_user rm -f "$d-wal" "$d-shm"
+    if as_run_user test -f "$d.bak"; then as_run_user mv -f "$d.bak" "$d"
+    else as_run_user rm -f "$d"; fi      # this release added it
+  done
+  $SUDO systemctl start "$SERVICE"
+}
+# Anything that fails between the stop and the start (a full disk, say) used to
+# leave the service down with half the DBs swapped.
+trap 'trap - ERR; say "swap FAILED"; rollback; rm -rf "$STAGE"; exit 3' ERR
+
+# A run killed mid-swap leaves a DB only as its .bak: put it back before a new
+# .bak is cut from nothing.
 for s in "${SWAP[@]}"; do
   IFS='|' read -r src dest name <<<"$s"
-  $SUDO mkdir -p "$(dirname "$dest")"
-  if [ -f "$dest" ]; then $SUDO cp -f "$dest" "$dest.bak"; BAK+=("$dest"); fi
-  $SUDO rm -f "$dest-wal" "$dest-shm"     # stale sidecars from the old DB
-  $SUDO cp -f "$src" "$dest"
-  # The service user must be able to read the DB and create WAL/-shm sidecars in
-  # its directory (SQLite WAL mode writes them even for read-only use).
-  $SUDO chown "$RUN_USER:" "$(dirname "$dest")" "$dest" 2>/dev/null || true
+  as_run_user mkdir -p "$(dirname "$dest")"
+  if ! as_run_user test -f "$dest" && as_run_user test -f "$dest.bak"; then
+    say "restoring $dest from .bak (an earlier swap was interrupted)"
+    as_run_user mv "$dest.bak" "$dest"
+  fi
+done
+
+say "stop service, swap"
+$SUDO systemctl stop "$SERVICE"
+for s in "${SWAP[@]}"; do
+  IFS='|' read -r src dest name <<<"$s"
+  as_run_user rm -f "$dest-wal" "$dest-shm" "$dest.bak"   # sidecars of the old DB
+  DONE+=("$dest")
+  if as_run_user test -f "$dest"; then as_run_user mv "$dest" "$dest.bak"; fi
+  as_run_user cp "$src" "$dest"
 done
 $SUDO systemctl start "$SERVICE"
 
 # ---- Phase 3: health probe; roll ALL back on failure ----
 say "health probe"
-ok=0
-for i in $(seq 1 15); do
-  if curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
-       -H 'Content-Type: application/json' \
-       -H 'Accept: application/json, text/event-stream' \
-       -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"update-db","version":"0"}}}' \
-       >/dev/null 2>&1; then ok=1; break; fi
-  sleep 1
-done
-if [ "$ok" = "1" ]; then
-  say "DONE — service healthy on ${#SWAP[@]} updated DB(s). Prior copies kept at <db>.bak"
-else
-  say "health probe FAILED — rolling back ${#BAK[@]} DB(s)"
-  $SUDO systemctl stop "$SERVICE"
-  for dest in "${BAK[@]}"; do
-    $SUDO rm -f "$dest-wal" "$dest-shm"
-    $SUDO cp -f "$dest.bak" "$dest"
-  done
-  $SUDO systemctl start "$SERVICE"
-  die "rolled back; check: journalctl -u $SERVICE -n 50"
+if ! health_probe; then
+  say "health probe FAILED"
+  trap - ERR
+  rollback
+  echo "[update-db] rolled back; check: journalctl -u $SERVICE -n 50" >&2
+  exit 3
 fi
+trap - ERR
+say "DONE — service healthy on ${#SWAP[@]} updated DB(s). Prior copies kept at <db>.bak"

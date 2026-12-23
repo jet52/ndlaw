@@ -56,8 +56,8 @@ class ToolCallLog(Middleware):
 
     # ---- what we can learn about the caller, defensively ----
     @staticmethod
-    def _client(context: MiddlewareContext) -> tuple[str | None, str | None, str | None]:
-        """(session id, client ip, user agent) — each None when unavailable (stdio, tests)."""
+    def _client(context: MiddlewareContext) -> tuple[str | None, str | None, str | None, str | None]:
+        """(session id, client ip, user agent, clientInfo.name) — each None when unavailable."""
         return client_info(context.fastmcp_context)
 
     @staticmethod
@@ -79,7 +79,7 @@ class ToolCallLog(Middleware):
 
     async def on_call_tool(self, context: MiddlewareContext, call_next: CallNext):
         name = getattr(context.message, "name", None) or "?"
-        session, ip, ua = self._client(context)
+        session, ip, ua, client = self._client(context)
         t0 = time.perf_counter()
         rec = {"ts": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "tool": name}
         cite = citation_arg(getattr(context.message, "arguments", None))
@@ -89,11 +89,11 @@ class ToolCallLog(Middleware):
             result = await call_next(context)
         except Exception as exc:
             rec.update(ok=False, error=type(exc).__name__, ms=round((time.perf_counter() - t0) * 1000),
-                       bytes=0, session=session, ip=ip, ua=ua)
+                       bytes=0, session=session, ip=ip, ua=ua, client=client)
             self._write(rec)
             raise
         rec.update(ok=not getattr(result, "is_error", False), ms=round((time.perf_counter() - t0) * 1000),
-                   bytes=self._size(result), session=session, ip=ip, ua=ua)
+                   bytes=self._size(result), session=session, ip=ip, ua=ua, client=client)
         self._write(rec)
         return result
 
@@ -113,11 +113,29 @@ def citation_arg(arguments) -> str | None:
     return v[:CITATION_MAX]
 
 
-def client_info(ctx) -> tuple[str | None, str | None, str | None]:
-    """(session id, client ip, user agent) for the current call — each None when
-    unavailable (stdio, tests). ``ctx`` is a fastmcp Context or None. Shared by
-    the tool log and the corpus-issue reports."""
+def client_name(ctx) -> str | None:
+    """Extract clientInfo.name from the MCP initialize handshake, or None."""
+    if ctx is None:
+        return None
+    for getter in (
+        lambda c: c.session.client_params.clientInfo.name,
+        lambda c: c.request_context.session.client_params.clientInfo.name,
+    ):
+        try:
+            val = getter(ctx)
+            if isinstance(val, str) and val.strip():
+                return " ".join(val.split())[:120]
+        except Exception:  # noqa: BLE001
+            continue
+    return None
+
+
+def client_info(ctx) -> tuple[str | None, str | None, str | None, str | None]:
+    """(session id, client ip, user agent, clientInfo.name) for the current call —
+    each None when unavailable (stdio, tests). ``ctx`` is a fastmcp Context or
+    None. Shared by the tool log and the corpus-issue reports."""
     session = ip = ua = None
+    client = client_name(ctx)
     if ctx is not None:
         try:
             session = ctx.session_id
@@ -131,7 +149,7 @@ def client_info(ctx) -> tuple[str | None, str | None, str | None]:
         ua = req.headers.get("user-agent")
     except Exception:  # noqa: BLE001 — not an HTTP transport
         pass
-    return session, ip, ua
+    return session, ip, ua, client
 
 
 def install_tool_log(mcp, path: str | os.PathLike[str] | None = None) -> ToolCallLog | None:

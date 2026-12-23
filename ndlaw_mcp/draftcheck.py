@@ -28,11 +28,25 @@ from . import notes, research
 # --------------------------------------------------------------------------- #
 
 
+# ", ¶ 12" / ", ¶¶ 3-5, 7" after a cite. A number that opens a parallel cite
+# (", ¶ 7, 908 N.W.2d 732") is not a paragraph.
+_PARA_ITEM = r"\d{1,3}(?:\s*[-–]\s*\d{1,3})?(?!\d)(?!\s*(?:N\.|ND\b|[A-Z]))"
+_PARA_PIN_RE = re.compile(rf"\s*,?\s*¶+\s*({_PARA_ITEM}(?:\s*,\s*{_PARA_ITEM})*)")
+
+
+def paragraph_pins(text: str, end: int) -> list[int]:
+    """The paragraph numbers pinpointed right after a cite ending at ``end``
+    (both ends of a range)."""
+    m = _PARA_PIN_RE.match(text[end:end + 120])
+    return [int(n) for n in re.findall(r"\d+", m.group(1))] if m else []
+
+
 def case_cite_spans(text: str) -> list[dict]:
     """Every ND / N.W. / N.D. reporter citation with its draft offsets.
 
     Returns ``[{start, end, kind: 'case', citation}]`` sorted by position;
-    ``citation`` is normalized to DB form (see ``research.extract_case_cites``).
+    ``citation`` is normalized to DB form (see ``research.extract_case_cites``)
+    and ``paragraphs`` lists any paragraph pinpoint written with it.
     """
     out: list[dict] = []
     seen: set[tuple[int, int]] = set()
@@ -45,6 +59,7 @@ def case_cite_spans(text: str) -> list[dict]:
             out.append({
                 "start": m.start(), "end": m.end(), "kind": "case",
                 "citation": research.normalize_cite_string(m.group(0)),
+                "paragraphs": paragraph_pins(text, m.end()),
             })
     out.sort(key=lambda c: c["start"])
     return out
@@ -118,6 +133,14 @@ _ADMIN_NEAR_RE = re.compile(
 _CHAPTER_CTX_RE = re.compile(r"(?:[Cc]hapters?|[Cc]h\.)[\s,]*$")
 _CHAPTER_OR_CODE_CTX_RE = re.compile(r"(?:[Cc]hapters?|[Cc]h\.|N\.?\s?D\.?\s?C\.?\s?C\.?)[\s,]*$")
 _MAX_NDCC_TITLE = 65.0
+# Between two numbers of one string cite: "§§ 12.1-20-03(1) and 12.1-20-99".
+# Only the first has "§§" before it; the second was never extracted.
+_SERIES_GAP_RE = re.compile(
+    r"(?:\s*\([0-9A-Za-z]{1,5}\))*\s*[,;]?\s*(?:and|or|&|to|through)?\s*(?:§§?\s*)?")
+_DATE_TOKEN_RE = re.compile(r"\d{1,2}-\d{1,2}-(?:1[89]|20)\d\d")
+# A word processor's en dash, figure dash or non-breaking hyphen between the
+# parts of a section number. One character for one, so offsets hold.
+_NUMBER_DASH_RE = re.compile(r"(?<=\d)[‐‑‒–](?=\d)")
 
 
 def statute_admin_spans(text: str) -> list[dict]:
@@ -129,13 +152,20 @@ def statute_admin_spans(text: str) -> list[dict]:
     skipped (not modeled as provisions).
     """
     out: list[dict] = []
+    text = _NUMBER_DASH_RE.sub("-", text)
+    prev: tuple[int, int] | None = None     # (end, segments) of the last cite taken
     for m in research._SECTION_RE.finditer(text):
         tok = m.group(1)
         segs = tok.split("-")
+        in_series = (prev is not None and prev[1] == len(segs)
+                     and m.start(1) > prev[0]
+                     and m.start(1) - prev[0] <= 60
+                     and not _DATE_TOKEN_RE.fullmatch(tok)
+                     and _SERIES_GAP_RE.fullmatch(text, prev[0], m.start(1)) is not None)
         before = text[max(0, m.start() - 40):m.start()]
         admin_near = _ADMIN_NEAR_RE.search(text[max(0, m.start() - 80):m.start()])
         has_ctx = _SECTION_CTX_RE.search(before)
-        if not (has_ctx or (admin_near and len(segs) >= 4)):
+        if not (has_ctx or in_series or (admin_near and len(segs) >= 4)):
             continue
         if len(segs) >= 4:
             kind, citation = "admin", f"N.D.A.C. § {tok}"
@@ -152,9 +182,11 @@ def statute_admin_spans(text: str) -> list[dict]:
             # sections ("Rev. Codes 1899, §§ 5034-5037"; "sections 12-14 of
             # the act"), which the 2026-11-07 sweep found reported as
             # `N.D.C.C. ch. 5034-5037`.
-            if not _CHAPTER_OR_CODE_CTX_RE.search(before) or float(segs[0]) > _MAX_NDCC_TITLE:
+            if (not (_CHAPTER_OR_CODE_CTX_RE.search(before) or in_series)
+                    or float(segs[0]) > _MAX_NDCC_TITLE):
                 continue
             kind, citation = "statute", f"N.D.C.C. ch. {tok}"
+        prev = (m.end(1), len(segs))
         out.append({
             "start": m.start(1), "end": m.end(1), "kind": kind,
             "citation": citation,

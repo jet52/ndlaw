@@ -43,6 +43,9 @@ PrivateTmp=true
 ProtectSystem=strict
 ProtectHome=true
 ReadWritePaths=/srv/ndcourts
+# ...but not its own code and venv: a compromised server must not be able to
+# rewrite what it, or the updater, runs next.
+ReadOnlyPaths=/srv/ndcourts/ndlaw-mcp
 ProtectKernelTunables=true
 ProtectKernelModules=true
 ProtectControlGroups=true

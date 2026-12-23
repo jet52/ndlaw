@@ -4,7 +4,7 @@ Like AG opinions (``ag_corpus.py``), JEAC opinions are immutable, dated
 documents — an opinions-flavored schema (one row per opinion, no version
 history), ATTACHed onto the shared MCP connection under alias ``jeac``.
 
-The corpus is tiny (22 opinions, 1990–2025, published at
+The corpus is tiny (26 opinions, 1990–2026, published at
 ndcourts.gov/supreme-court/committees/judicial-ethics-advisory-committee/opinions)
 and heavily construes the N.D. Code of Judicial Conduct — jetcite's existing
 ``ndcodejudconduct`` recognizers cover the outbound cites.
@@ -34,6 +34,19 @@ JEAC_CORPUS = {
 # Opinion numbers are <year>-<seq>: two-digit years through the 1990s
 # ("90-1" … "96-1"), four-digit after ("2000-1" … "2025-1").
 _NUM_RE = re.compile(r"^(\d{2}|\d{4})-(\d+)$")
+
+
+# "N.D. Jud. Ethics Advisory Op. 96-1", "JEAC Op. 2019-1",
+# "Judicial Ethics Advisory Committee Opinion 2016-2"
+_CITE_RE = re.compile(
+    r"^(?:N\.?\s?D\.?\s?)?(?:Jud(?:icial|\.)?\s+Ethics\s+Advisory(?:\s+Comm(?:ittee|\.)?)?|JEAC)"
+    r"\s*(?:Op(?:inion)?\.?)?\s*(?:No\.?\s*)?(?P<num>\d{2,4}-\d+)$", re.I)
+
+
+def parse_cite(citation: str) -> str | None:
+    """The opinion number a whole-string committee citation names, or None."""
+    m = _CITE_RE.match(re.sub(r"\s+", " ", (citation or "").strip().rstrip(".")))
+    return m.group("num") if m else None
 
 
 def opinion_year(opinion_number: str) -> int | None:
@@ -120,6 +133,7 @@ def create_jeac_schema(conn: sqlite3.Connection) -> None:
                                             --  no per-opinion status markers as of 2026-07)
             text_content TEXT,              -- full opinion text
             text_source TEXT,               -- 'pdf-text' | 'ocr'
+            text_layout TEXT,               -- 'reflow' = paragraphs/tab quotes/[nN] footnotes; NULL = raw PDF lines
             source_url TEXT,                -- absolute ndcourts.gov PDF URL
             source_path TEXT,               -- path to the locally cached source PDF
             scraped_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now')),
@@ -208,6 +222,11 @@ def create_jeac_schema(conn: sqlite3.Connection) -> None:
             VALUES (new.id, new.opinion_number, COALESCE(new.digest,''), COALESCE(new.text_content,''));
         END;
     """)
+    # Additive migration (2026-12-18): CREATE TABLE IF NOT EXISTS won't alter an
+    # existing table, and the opinions shipped before this column was added.
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(jeac_opinions)")}
+    if cols and "text_layout" not in cols:
+        conn.execute("ALTER TABLE jeac_opinions ADD COLUMN text_layout TEXT")
     conn.commit()
 
 

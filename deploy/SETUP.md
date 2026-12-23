@@ -102,11 +102,11 @@ sudo -u ndcourts bash -lc '
 > Constitution, court rules, N.D.C.C. statutes, and Administrative Code from
 > separate per-corpus DBs (`constitution.db`, `rules.db`, `statutes.db`,
 > `admincode.db`). These ship as additional release assets and are fetched +
-> validated automatically by `deploy/update-db.sh` (and the nightly
+> validated automatically by `update-db.sh` (and the nightly
 > self-update) — see §8. The server's `attach_corpora()` serves whatever corpus
 > DBs are present, each placed where the installed package resolves it, so no
 > extra config is needed. To pull them on first install, run
-> `sudo /srv/ndcourts/ndlaw-mcp/deploy/update-db.sh` once the service is up.
+> `sudo /usr/local/lib/ndlaw/update-db.sh` once the service is up (installed in §8).
 
 ## 3. Run it as a service
 
@@ -225,6 +225,19 @@ The endpoint is **`/mcp`** (no trailing slash — `/mcp/` 307-redirects).
 
 ## 8. Updating the databases
 
+**First, install the scripts root runs.** The checkout belongs to `ndcourts`, the
+account the public server runs as, so root must not execute files from it: a
+compromised server could rewrite them. Read the three scripts, then copy them to a
+root-owned directory:
+
+```bash
+sudo /srv/ndcourts/ndlaw-mcp/deploy/install-root-scripts.sh   # -> /usr/local/lib/ndlaw
+```
+
+Run it again when a deploy email says a release changed them. An existing
+`ndlaw-update.service` or `sudoers.d` rule that names the checkout must be pointed at
+`/usr/local/lib/ndlaw/self-update.sh` (§8a); the installer lists any that still do.
+
 The databases ship as GitHub release assets — `opinions.db.zip` plus one per
 primary-law corpus (`constitution.db.zip`, `rules.db.zip`, `statutes.db.zip`,
 `admincode.db.zip`), each with a `.sha256`. Updating is a publish-then-pull: cut
@@ -249,7 +262,10 @@ changes only server code) deploys without re-uploading the ~600 MB of DBs.
 `self-update.sh` detects the absent `opinions.db.zip`, skips `update-db.sh`
 entirely, and instead restarts the service to load the reinstalled code and
 health-probes it — rolling the *code* back to the previously-deployed tag if the
-probe fails (the DBs are never touched). Note the bootstrap: the **running**
+probe fails (the DBs are never touched). A DB release that fails goes back whole:
+databases from their `.bak` files, code to the previous tag. A release that was
+swapped in and failed is recorded in `/var/lib/ndlaw-update/failed-release` and not
+retried by the timer; `RETRY=1` forces one more try. Note the bootstrap: the **running**
 updater is what processes the next release, so this behavior applies to releases
 made *after* the version that introduced it; the introducing release itself must
 still carry the DB assets.
@@ -260,12 +276,15 @@ still carry the DB assets.
 NDLAW_SSH=<your-ssh-host> deploy/push-db.sh
 ```
 
-Four stages: `scripts/make_release.sh` builds and verifies the DB assets (no
+The test suite runs first and stops the release if it fails. Then four stages:
+`scripts/make_release.sh` builds and verifies the DB assets (no
 publishing); `scripts/publish.sh --public` pushes dev, then builds the public code
 subset from `publish/manifest.tsv` and pushes ONLY that; `gh release create` pins
 the `v<version>` tag to the resulting **public** commit and attaches the assets;
-then it SSHes in to run `deploy/self-update.sh`, which pins the code to the new
-tag, reinstalls, swaps the DBs, restarts, and health-probes.
+then it SSHes in to run the installed `self-update.sh`, which pins the code to the new
+tag, reinstalls, swaps the DBs, restarts, and health-probes (the probe asks by the
+public host names, `PUBLIC_HOSTS`, not only by loopback). Last, the smoke suite
+queries the public site; if a check fails the script says so and exits nonzero.
 
 **The tag must be pinned to a public commit, never a dev one.** This script used to
 call `make_release.sh --publish`, which ran `git push origin "$BRANCH"` — on a
@@ -280,7 +299,7 @@ remote, that publishes the whole private history. `--publish` is retired.
 > then `sudo systemctl restart ndlaw-mcp`.
 
 **Server side only** (publishing the release separately, or pulling on the box).
-`deploy/update-db.sh` downloads each shipped DB from the latest release,
+`update-db.sh` downloads each shipped DB from the latest release,
 **verifies its sha256**, validates each staged DB (`PRAGMA quick_check` + a
 per-DB row floor), then **stops the service once, swaps all atomically (keeping a
 `<db>.bak` each), clears stale
@@ -289,8 +308,8 @@ to `.bak` if the probe fails**. Run it as **root** (the `ndcourts` home is not
 readable by your login user, so `sudo -u ndcourts` fails its venv preflight):
 
 ```bash
-sudo /srv/ndcourts/ndlaw-mcp/deploy/update-db.sh --dry-run   # download + validate only
-sudo /srv/ndcourts/ndlaw-mcp/deploy/update-db.sh             # validate, swap, health-check
+sudo /usr/local/lib/ndlaw/update-db.sh --dry-run   # download + validate only
+sudo /usr/local/lib/ndlaw/update-db.sh             # validate, swap, health-check
 ```
 
 > Don't `unzip -o` over the live `opinions.db` by hand: it overwrites an open
@@ -308,7 +327,7 @@ the rest. Components live in `deploy/`: `self-update.sh`, `ndlaw-update.service`
 `ndlaw-update.timer`.
 
 ```bash
-# 1. systemd units
+# 1. systemd units (the service runs /usr/local/lib/ndlaw/self-update.sh: see §8)
 sudo cp /srv/ndcourts/ndlaw-mcp/deploy/ndlaw-update.{service,timer} /etc/systemd/system/
 
 # 2. (optional) email target — kept out of the repo
@@ -318,7 +337,7 @@ echo 'MAIL_TO=you@example.com' | sudo tee /etc/ndlaw-update.env
 #    until something newer ships
 echo "$(curl -fsS -o /dev/null -w '%{url_effective}' -L \
   https://github.com/jet52/ndlaw/releases/latest | sed 's#.*/##')" \
-  | sudo tee /srv/ndcourts/.deployed-release
+  | sudo install -D -m 644 /dev/stdin /var/lib/ndlaw-update/deployed-release
 
 # 4. enable the timer
 sudo systemctl daemon-reload
@@ -348,9 +367,9 @@ Scope it to the script's absolute path, keep it in its own `sudoers.d`
 fragment, and validate with `visudo -c` before you log out:
 
 ```bash
-# <deploy-user> = the SSH login account; <install-dir> = where the repo lives
-# on the server (this guide uses /srv/ndcourts/ndlaw-mcp).
-echo '<deploy-user> ALL=(root) NOPASSWD: <install-dir>/deploy/self-update.sh' \
+# <deploy-user> = the SSH login account. Name the root-owned copy, never the
+# checkout's: the service account can write that one.
+echo '<deploy-user> ALL=(root) NOPASSWD: /usr/local/lib/ndlaw/self-update.sh' \
   | sudo tee /etc/sudoers.d/ndlaw-selfupdate
 sudo chmod 440 /etc/sudoers.d/ndlaw-selfupdate
 sudo visudo -c

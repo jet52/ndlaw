@@ -640,6 +640,8 @@ def block(row, direction: str, *, with_changes: bool = True) -> dict:
         e["act_sections"] = {"repeals": row["repeal_section"], "enacts": row["enact_section"]}
     e["basis"] = row["basis"]
     e["reviewed"] = bool(row["reviewed"])
+    if not row["reviewed"]:
+        e["reviewed_note"] = "This link was made by matching text; no one has reviewed it."
     if row["similarity"] is not None:
         e["similarity"] = row["similarity"]
     if with_changes:

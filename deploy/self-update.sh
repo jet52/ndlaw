@@ -18,22 +18,36 @@
 #   3. records the new tag and emails the result.
 # When already current it exits silently (no download, no restart, no email).
 #
-# Runs as ROOT so it can systemctl and write under /srv/ndcourts; git/uv steps
-# and the corpus-DB path resolution drop to the service user (the unit's User=,
-# e.g. ndcourts) via sudo, since corpus DBs resolve per-$HOME.
+# Runs as ROOT so it can systemctl; git/uv steps, and every write under the
+# service user's directories, drop to that user (the unit's User=, e.g.
+# ndcourts) via sudo.
+#
+# INSTALL IT ROOT-OWNED: deploy/install-root-scripts.sh copies it, update-db.sh
+# and health-probe.sh to /usr/local/lib/ndlaw. Run from the checkout, root would
+# execute files the service account can rewrite, so a compromise of the public
+# server would be a compromise of the machine. A release that changes these
+# scripts says so in its deploy email; review them and run the installer again.
 #
 # Config via env (defaults match deploy/SETUP.md's /srv/ndcourts layout):
-#   APP_HOME, REPO, RUN_USER, SERVICE, SLUG, MARKER, MAIL_TO, MAIL_FROM, LOCK
+#   APP_HOME, REPO, RUN_USER, SERVICE, SLUG, STATE_DIR, MAIL_TO, MAIL_FROM, LOCK,
+#   PUBLIC_HOSTS
+# A release that was swapped in and failed its probe is not tried again by the
+# timer (it would take the site down daily); RETRY=1 tries it once more.
 # Set MAIL_TO (and configure a sendmail-compatible MTA) to get email; without
 # it, results go to journald only (journalctl -u ndlaw-update).
 set -euo pipefail
+SELF_DIR="$(dirname "$(readlink -f "$0")")"
+. "$SELF_DIR/health-probe.sh"
 
 APP_HOME="${APP_HOME:-/srv/ndcourts}"
 REPO="${REPO:-$APP_HOME/ndlaw-mcp}"
 RUN_USER="${RUN_USER:-ndcourts}"
 SERVICE="${SERVICE:-ndlaw-mcp}"
 SLUG="${SLUG:-jet52/ndlaw}"
-MARKER="${MARKER:-$APP_HOME/.deployed-release}"
+STATE_DIR="${STATE_DIR:-/var/lib/ndlaw-update}"         # root-owned
+MARKER="$STATE_DIR/deployed-release"
+FAILED="$STATE_DIR/failed-release"
+OLD_MARKER="$APP_HOME/.deployed-release"                # before 2026-12-21
 MAIL_TO="${MAIL_TO:-}"
 MAIL_FROM="${MAIL_FROM:-ndlaw-update@$(hostname -f 2>/dev/null || hostname)}"
 LOCK="${LOCK:-/run/ndlaw-update.lock}"
@@ -64,28 +78,27 @@ reinstall_code() {
     && sudo -u "$RUN_USER" bash -lc "cd '$REPO' && PATH=\"\$HOME/.local/bin:\$PATH\" uv pip install . >/dev/null 2>&1"
 }
 
-# True if the latest release ships DB assets (so update-db.sh has something to
-# fetch). A one-byte ranged GET of opinions.db.zip: 200/206 ⇒ present, 404 ⇒
-# code-only release. GitHub honors Range on release assets, so this does not
-# pull the ~600 MB file. update-db.sh remains the authority on DB validation;
-# this only routes between the DB path and the code-only path.
-release_has_db_assets() {
-  curl -fsSL -r 0-0 -o /dev/null "$REPO_BASE/opinions.db.zip" 2>/dev/null
+# Does the latest release ship DB assets? A one-byte ranged GET of
+# opinions.db.zip: 200/206 yes, 404 no (a code-only release), anything else is
+# unknown. An unreachable asset used to read as "code-only", which put new code
+# on old databases.
+release_db_assets() {
+  local code
+  code="$(curl -sL -r 0-0 -o /dev/null -w '%{http_code}' "$REPO_BASE/opinions.db.zip" 2>/dev/null)" || code=000
+  case "$code" in 200|206) echo yes ;; 404) echo no ;; *) echo "unknown (HTTP $code)" ;; esac
 }
 
-# Health-probe the local service (mirrors update-db.sh's probe). Returns 0 once
-# an MCP initialize handshake succeeds within ~15s, else 1.
-health_probe() {
-  local i
-  for i in $(seq 1 15); do
-    if curl -fsS -X POST "http://127.0.0.1:$PORT/mcp" \
-         -H 'Content-Type: application/json' \
-         -H 'Accept: application/json, text/event-stream' \
-         -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"self-update","version":"0"}}}' \
-         >/dev/null 2>&1; then return 0; fi
-    sleep 1
-  done
-  return 1
+# Put the previous release's code back after a failed deploy; restart if asked.
+restore_code() {  # restart?(1/0) — sets CODE_STATE for the email
+  if [ "$deployed" = none ] || ! reinstall_code "$deployed"; then
+    CODE_STATE="THE CODE COULD NOT BE ROLLED BACK (was: $deployed) — it is at $tag over the previous databases. Investigate now."
+    return 1
+  fi
+  CODE_STATE="Code rolled back to $deployed."
+  [ "$1" = 1 ] || return 0
+  systemctl restart "$SERVICE"
+  if health_probe; then CODE_STATE="$CODE_STATE Service healthy."
+  else CODE_STATE="$CODE_STATE THE SERVICE IS STILL FAILING ITS PROBE — investigate now."; return 1; fi
 }
 
 main() {
@@ -112,11 +125,22 @@ main() {
     *) log "ABORT: unexpected tag '$tag' from '$latest_url'"; exit 1 ;;
   esac
 
+  install -d -m 755 "$STATE_DIR"
+  if [ ! -f "$MARKER" ] && [ -f "$OLD_MARKER" ]; then
+    sudo -u "$RUN_USER" head -c 40 "$OLD_MARKER" | tr -cd 'v0-9.\n' > "$MARKER"
+  fi
   deployed="$(cat "$MARKER" 2>/dev/null || echo none)"
   if [ "$tag" = "$deployed" ]; then
     log "already at $tag — nothing to do"
     exit 0
   fi
+  if [ "$tag" = "$(cat "$FAILED" 2>/dev/null || true)" ] && [ "${RETRY:-0}" != 1 ]; then
+    log "$tag failed its health probe before; not retrying (RETRY=1 to force)"
+    exit 0
+  fi
+  local assets
+  assets="$(release_db_assets)"
+  case "$assets" in yes|no) ;; *) log "ABORT: cannot tell whether $tag ships databases: $assets"; exit 1 ;; esac
   log "new release detected: $deployed -> $tag"
 
   # 1) Pin code to the tag and reinstall (non-editable venv ⇒ reinstall is mandatory).
@@ -128,29 +152,53 @@ main() {
          "git checkout $tag failed on $host. No change made."; exit 1; }
   sudo -u "$RUN_USER" bash -lc "cd '$REPO' && PATH=\"\$HOME/.local/bin:\$PATH\" uv pip install . >/dev/null 2>&1" \
     || { notify "ndlaw deploy FAILED ($tag): pip install" \
-         "uv pip install . failed on $host deploying $tag. Code is checked out at $tag but not installed; service still on prior code. Investigate."; exit 1; }
+         "uv pip install . failed on $host deploying $tag. The service was not restarted. $(restore_code 0 >&2 || true; echo "$CODE_STATE")"; exit 1; }
 
   # 1b) Refresh the static landing page so the per-release stamped counts
   # (scripts/stamp_counts.py, push-db stage 0) reach the live site. Non-fatal.
   if [ -d /var/www/ndlaw.org ] && [ -d "$REPO/deploy/ndlaw-landing" ]; then
-    cp "$REPO"/deploy/ndlaw-landing/* /var/www/ndlaw.org/ \
-      || log "WARN: landing-page refresh failed (site serves the previous copy)"
+    # Read as the service user, so a symlink there cannot publish a root file.
+    local f
+    for f in "$REPO"/deploy/ndlaw-landing/*; do
+      sudo -u "$RUN_USER" cat "$f" > "$STATE_DIR/landing.tmp" \
+        && install -m 644 "$STATE_DIR/landing.tmp" "/var/www/ndlaw.org/$(basename "$f")" \
+        || log "WARN: landing-page refresh failed for $(basename "$f")"
+    done
+    rm -f "$STATE_DIR/landing.tmp"
   fi
 
+  # 1c) The root-owned deploy scripts do not update themselves. Say when they differ.
+  local s stale=""
+  for s in self-update.sh update-db.sh health-probe.sh; do
+    sudo -u "$RUN_USER" cat "$REPO/deploy/$s" 2>/dev/null | cmp -s - "$SELF_DIR/$s" || stale="$stale $s"
+  done
+  [ -z "$stale" ] || stale=" NOTE: $tag changes the root deploy scripts ($stale ). Review them, then run: sudo $REPO/deploy/install-root-scripts.sh"
+
   # 2) Activate the new code. Two paths, chosen by whether the release ships DBs.
-  if release_has_db_assets; then
+  if [ "$assets" = yes ]; then
     # DB release: update-db.sh verifies sha256, validates, swaps (keeping .bak),
     # restarts the service (loading the new code), health-probes, and
-    # auto-rolls-back the DB on probe failure.
-    if "$REPO/deploy/update-db.sh"; then
-      echo "$tag" > "$MARKER"
+    # auto-rolls-back the DB on probe failure (exit 3; exit 1 = nothing swapped).
+    local rc=0
+    "$SELF_DIR/update-db.sh" || rc=$?
+    if [ "$rc" = 0 ]; then
+      echo "$tag" > "$MARKER"; rm -f "$FAILED"
       local n
       n="$(sudo -u "$RUN_USER" sqlite3 "$APP_HOME/opinions.db" 'SELECT COUNT(*) FROM opinions;' 2>/dev/null || echo '?')"
       notify "ndlaw deployed $tag" \
-        "Server $host is now on $tag (opinions=$n). Code pinned to the tag and reinstalled; DB swapped and health-probed OK. Prior DB kept at $APP_HOME/opinions.db.bak."
+        "Server $host is now on $tag (opinions=$n). Code pinned to the tag and reinstalled; DB swapped and health-probed OK. Prior DB kept at $APP_HOME/opinions.db.bak.$stale"
+    elif [ "$rc" = 3 ]; then
+      echo "$tag" > "$FAILED"
+      restore_code 1 || true
+      notify "ndlaw deploy FAILED ($tag): rolled back" \
+        "$tag was swapped in on $host and failed; the databases were restored from .bak. $CODE_STATE $tag will not be retried by the timer (RETRY=1 to force). Logs: journalctl -u $SERVICE -n 50."
+      exit 1
     else
-      notify "ndlaw deploy FAILED ($tag): update-db rolled back" \
-        "update-db.sh failed/rolled back on $host deploying $tag; DB restored from .bak. NOTE: code is already at $tag, so code and DB may be mismatched — investigate before the next run. Logs: journalctl -u $SERVICE -n 50."
+      # Nothing was swapped or restarted, but the new code is installed: a
+      # crash-restart would run it over the old databases.
+      restore_code 0 || true
+      notify "ndlaw deploy FAILED ($tag): databases not updated" \
+        "update-db.sh stopped before swapping anything on $host (download or validation). $CODE_STATE The next run tries $tag again. Logs: journalctl -u ndlaw-update -n 50."
       exit 1
     fi
   else
@@ -160,19 +208,15 @@ main() {
     log "code-only release (no DB assets) — restart service + health-probe"
     systemctl restart "$SERVICE"
     if health_probe; then
-      echo "$tag" > "$MARKER"
+      echo "$tag" > "$MARKER"; rm -f "$FAILED"
       notify "ndlaw deployed $tag (code-only)" \
-        "Server $host is now on $tag. Code reinstalled and the service restarted + health-probed OK; databases unchanged (no DB assets in this release)."
+        "Server $host is now on $tag. Code reinstalled and the service restarted + health-probed OK; databases unchanged (no DB assets in this release).$stale"
     else
       log "health probe FAILED after code-only deploy — rolling code back to $deployed"
-      if [ "$deployed" != "none" ] && reinstall_code "$deployed"; then
-        systemctl restart "$SERVICE"
-        notify "ndlaw deploy FAILED ($tag): code rolled back to $deployed" \
-          "Health probe failed after the code-only deploy of $tag on $host; rolled the code back to $deployed and restarted. Marker left at $deployed. Logs: journalctl -u $SERVICE -n 50."
-      else
-        notify "ndlaw deploy FAILED ($tag): ROLLBACK FAILED — service may be down" \
-          "Health probe failed deploying $tag and the code rollback to '$deployed' also failed on $host. The service may be DOWN — investigate now. Logs: journalctl -u $SERVICE -n 50."
-      fi
+      echo "$tag" > "$FAILED"
+      restore_code 1 || true
+      notify "ndlaw deploy FAILED ($tag): code-only release" \
+        "Health probe failed after the code-only deploy of $tag on $host. $CODE_STATE $tag will not be retried by the timer (RETRY=1 to force). Logs: journalctl -u $SERVICE -n 50."
       exit 1
     fi
   fi

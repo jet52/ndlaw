@@ -43,6 +43,20 @@ _TWIN_RE = re.compile(r"(\d{4})-(SO|O)-(\d+)", re.I)
 _TYPE_OF_PREFIX = {"SO": "O"}
 
 
+# A whole-string citation: "N.D. Op. Att'y Gen. 2015-L-12", "N.D.A.G. 2015-L-12",
+# "Att'y Gen. Op. 96-L-205", "AG Op. 2024-O-01".
+_CITE_RE = re.compile(
+    r"^(?:N\.?\s?D\.?\s?)?(?:(?:Op(?:inion)?s?\.?\s+(?:of\s+(?:the\s+)?)?)?Att(?:orne)?(?:['’‘`])?y\.?\s*Gen(?:eral|\.)?"
+    r"(?:\s+Op(?:inion)?\.?)?|A\.?\s?G\.?(?:\s+Op(?:inion)?\.?)?)\s*(?:No\.?\s*)?"
+    r"(?P<num>\d{2,4}-(?:(?:SO|[A-Za-z])-)?\d+)$", re.I)
+
+
+def parse_cite(citation: str) -> str | None:
+    """The opinion number a whole-string AG-opinion citation names, or None."""
+    m = _CITE_RE.match(re.sub(r"\s+", " ", (citation or "").strip().rstrip(".")))
+    return m.group("num") if m else None
+
+
 def twin_number(opinion_number: str) -> str | None:
     """The other spelling of a modern open-records number: '2026-O-22' ↔
     '2026-SO-22' (case kept from the input's letters). None for any other shape."""

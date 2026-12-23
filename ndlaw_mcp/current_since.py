@@ -141,6 +141,10 @@ def sentence(stamp: dict | None, today: date | None = None) -> str | None:
         acts = "per the effective-date note the code carried with this text; act not identified"
     elif basis == "contingent-dated":
         tail = ", on a condition the act states"
+    elif basis == "act-1961-95":
+        # JT 2026-12-21: the last indexed act of 1961-1995 has the current text's own words
+        tail = ("; the act, read by machine from the scanned volume, has the same words, "
+                "and no later amendment was found")
     elif rule and ("applicability" in basis or "retroactive" in basis):
         tail = _rule_clause(rule)
     return f"Current text effective {when} ({acts}){tail}. {_not_met(stamp)}{_CAVEAT}{_pending(stamp, today_iso)}"

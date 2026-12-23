@@ -1057,8 +1057,10 @@ def inferred_floor_of(row) -> str | None:
     inference (``loader_flags`` ``floor-1997:cap<YYYYMMDD>``, JT 2026-12-15): no indexed act
     touched the section between 1997-01-01 and that capture, so the captured text is served
     back to 1997-01-01. None for any other row. Before the returned date the text is inferred;
-    from it on, the row is the compiled Code as captured."""
-    m = re.search(r"floor-1997:cap(\d{4})(\d{2})(\d{2})", _row_get(row, "loader_flags") or "")
+    from it on, the row is the compiled Code as captured. Also a row opened at the 1961-1995 act
+    that wrote its words (``act-1961-95:cap<YYYYMMDD>``, JT 2026-12-21), which is still the
+    captured text."""
+    m = re.search(r"(?:floor-1997|act-1961-95):cap(\d{4})(\d{2})(\d{2})", _row_get(row, "loader_flags") or "")
     return f"{m.group(1)}-{m.group(2)}-{m.group(3)}" if m else None
 
 
@@ -1143,6 +1145,12 @@ def _date_warning(row) -> str | None:
                 "effect December 1, 2011 and was suspended from February 7, 2012 by a referendum petition.")
     # the 1997 floor (JT 2026-12-15, rulings 1 and 5): served back to 1997 on an inference
     cap = inferred_floor_of(row)
+    if cap and "act-1961-95:" in flags:
+        return (f"Dated to the effective date ({start}) of {auth or 'the act'}, the last act of 1961-1995 "
+                f"the session-law index holds for this section. The text is the compiled Code's, first "
+                f"captured on {cap}; the act as printed in the session laws has the same words. The act was "
+                f"read by machine from scanned volumes and the index can miss an act, so for a date before "
+                f"{cap}, confirm against the session laws.")
     if cap:
         return (f"The start of this version is INFERRED, not recorded. The text was first captured in the "
                 f"compiled Code on {cap}. It is served for dates back to 1997-01-01 because the session-law "

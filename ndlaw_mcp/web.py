@@ -51,6 +51,7 @@ from . import corpus, current_since, posted_text, proofread, rule_notes, tables_
 from . import defined_terms as defterms
 from . import provision_crosswalk as xwalk
 from . import cite_alias
+from . import resolve as resolver
 from .db import DEFAULT_DB_PATH, get_connection
 
 PAGE_SIZE = 50
@@ -168,6 +169,38 @@ def canonical_path(conn, opinion_id: int) -> str:
         fam = {"D": "ND", "W": "NW"}[m.group(2)] + (m.group(3) or "")
         return f"/{fam}/{m.group(1)}/{m.group(4)}"
     return f"/cite/id{opinion_id}"
+
+
+# A volume, page, id or chapter number out of a URL. str.isdigit() also accepts
+# '²', which int() refuses, and any length, which int() and SQLite refuse: each
+# was a 500.
+_NUM = re.compile(r"[0-9]{1,9}")
+
+
+def _is_iso_date(s: str) -> bool:
+    try:
+        return date.fromisoformat(s).isoformat() == s
+    except ValueError:
+        return False
+
+
+def _is_num(s: str | None) -> bool:
+    return s is not None and _NUM.fullmatch(s) is not None
+
+
+def opinion_url(conn, opinion_id: int, sub: str | None = None, page: int | None = None) -> str:
+    """An opinion's URL, or its ``/citing`` / ``/cited`` page's, that names THAT
+    opinion. Where the primary cite is printed with another opinion's, the bare
+    path is a page of choices (and its sub-page was the first sharer's), so the
+    id goes in the query."""
+    path = canonical_path(conn, opinion_id)
+    shared = conn.execute(
+        "SELECT COUNT(*) FROM citations WHERE citation = (SELECT citation FROM citations "
+        "WHERE opinion_id = ? AND is_primary = 1 LIMIT 1)", (opinion_id,)).fetchone()[0] > 1
+    query = [f"id={opinion_id}"] if shared else []
+    if page is not None:
+        query.append(f"page={page}")
+    return path + (f"/{sub}" if sub else "") + ("?" + "&".join(query) if query else "")
 
 
 def _rows_for_cite(conn, cite: str) -> list[sqlite3.Row]:
@@ -820,8 +853,9 @@ def _provision_spec_for_text(text: str):
 # whitespace windows of the query. Every provision short key carries its
 # corpus prefix ('ndcc…', 'ndrcivp…'), so a window can only resolve if it
 # actually names an authority.
-_EDGE_LEAD = re.compile(r"^[\"'“‘(\[{<]+")
-_EDGE_TRAIL = re.compile(r"[\"'”’\]}>.,;:!?]+$")
+_EDGE_LEAD = "\"'“‘([{<"
+_EDGE_TRAIL = "\"'”’]}>.,;:!?"
+_MAX_CITE_QUERY = 600       # no citation is longer; past it the query is cut
 _MAX_WINDOW_TOKENS = 12     # longest citation is ~6 tokens; headroom is cheap
 _MAX_SCAN_TOKENS = 60       # bound the work on a pasted paragraph
 
@@ -832,32 +866,16 @@ def _trim_edges(text: str) -> str:
     prev = None
     while text != prev:
         prev = text
-        text = _EDGE_TRAIL.sub("", _EDGE_LEAD.sub("", text.strip()))
+        text = text.strip().lstrip(_EDGE_LEAD).rstrip(_EDGE_TRAIL)
         if text.endswith(")") and text.count(")") > text.count("("):
             text = text[:-1]
     return text
 
 
-# 'N.D. Admin. Code § 75-02-01' is the long form of 'N.D.A.C. § 75-02-01'
-# (lookup_authority accepts both); the short keys carry only the latter.
-_ADMIN_CODE_LONG = re.compile(
-    r"\bN\.?\s?D\.?\s+Admin(?:istrative|\.)?\s+Code\b\.?", re.I)
-
 # AG and JEAC opinions. A letter-form AG number ('2026-L-04', '99-O-10') is
 # unambiguous on its own; the all-digit AG numbers ('92-9') and every JEAC
 # number ('2019-3') are not, so they resolve only after a naming prefix.
-_APOS = "['’]?"
 _AG_BARE = re.compile(r"^(?:\d{2}|\d{4})-(?:SO|[A-Z])-\d{1,3}$", re.I)
-_AG_PREFIXED = re.compile(
-    r"^(?:N\.?\s?D\.?\s+)?"
-    rf"(?:Op(?:inion)?s?\.?\s+(?:of\s+the\s+)?Att(?:orney|{_APOS}y)\.?\s+Gen(?:eral|\.)?"
-    rf"|Att(?:orney|{_APOS}y)\.?\s+Gen(?:eral|\.)?\s+Op(?:inion|\.)?"
-    r"|A\.?G\.?(?:\s+Op(?:inion|\.)?)?)"
-    r"\s*(?:No\.?\s*)?(?P<num>[0-9][0-9A-Za-z\-]*)$", re.I)
-_JEAC_PREFIXED = re.compile(
-    r"^(?:N\.?\s?D\.?\s+)?"
-    r"(?:JEAC|Jud(?:icial|\.)?\s+Ethics\s+Advisory(?:\s+Comm(?:ittee|\.)?)?)"
-    r"\s*(?:Op(?:inion|\.)?)?\s*(?:No\.?\s*)?(?P<num>\d{2,4}-\d{1,3})$", re.I)
 
 
 def _document_for_text(text: str) -> str | None:
@@ -865,12 +883,11 @@ def _document_for_text(text: str) -> str | None:
     exists in the installed corpus, or None."""
     from . import ag_corpus, jeac_corpus
     t = re.sub(r"\s+", " ", text).strip()
-    m = _JEAC_PREFIXED.match(t)
-    if m:
-        kind, num, key = "jeac", m.group("num"), jeac_corpus.cite_key(m.group("num"))
+    num = jeac_corpus.parse_cite(t)
+    if num:
+        kind, key = "jeac", jeac_corpus.cite_key(num)
     else:
-        m = _AG_PREFIXED.match(t)
-        num = m.group("num") if m else (t if _AG_BARE.match(t) else None)
+        num = ag_corpus.parse_cite(t) or (t if _AG_BARE.match(t) else None)
         if num is None:
             return None
         kind, key = "ag", ag_corpus.cite_key(num)
@@ -919,12 +936,17 @@ def _resolve_exact(text: str):
     safe and it keeps 'N.D.C.C. § …' out of the opinion patterns."""
     if not text:
         return None
-    text = _ADMIN_CODE_LONG.sub("N.D.A.C.", text)
+    text = resolver.respell(text)
     # a session law first: its forms carry 'ch. N', which the code-chapter
     # matcher must not get to read
     sl_path = _session_law_for_text(text)
     if sl_path is not None:
         return ("doc", sl_path)
+    # a jury instruction has its own page, which says so when it is not held
+    from . import ndji_corpus
+    ji = ndji_corpus.parse_cite(text)
+    if ji and ji["number"]:
+        return ("doc", f"/ndji/{ji['number']}")
     chapter = _chapter_for_text(text)
     if chapter is not None:
         return ("chapter", chapter)
@@ -979,7 +1001,7 @@ def resolve_free_text(q: str):
     resort is the opinion extractor, which also finds cites glued to
     punctuation ('2020 ND 30,¶5').
     """
-    q = re.sub(r"\s+", " ", q).strip()
+    q = re.sub(r"\s+", " ", q[:_MAX_CITE_QUERY]).strip()
     for text in (q, _trim_edges(q)):
         hit = _resolve_exact(text)
         if hit:
@@ -1088,7 +1110,7 @@ def _session_law_page(request: Request, session: str, chapter: str) -> Response:
     is never shown (the volume prints struck and added words unmarked)."""
     from . import ag_corpus, sl_corpus
     token = f"sl/{session}/{chapter}"
-    if not chapter.isdigit():
+    if not _is_num(chapter):
         return _not_found(request, token)
     conn = _conn()
     try:
@@ -1650,13 +1672,32 @@ def _prov_page(request: Request, name: str, citation: str, canon: str,
             return _not_found(request, citation)
         as_of = request.query_params.get("as_of", "")
         ver = None
-        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", as_of):
+        as_of_note = ""
+        if as_of and not _is_iso_date(as_of):
+            as_of_note = (f"The date asked for, {as_of[:40]}, is not a date in the form "
+                          "YYYY-MM-DD. This is the current text.")
+            as_of = ""
+        if as_of:
             for v in versions:
                 if (v["effective_start"] or "") <= as_of and \
                         (v["effective_end"] is None
                          or as_of < v["effective_end"]):
                     ver = v
                     break
+        if ver is None and as_of:
+            # No version held covers the date. Before the first one this is a
+            # gap in what was captured: serve the earliest, as lookup_authority
+            # does. Otherwise nothing was in force. Either way, say so.
+            first = versions[0]
+            if first["effective_start"] and as_of < first["effective_start"]:
+                ver = first
+                as_of_note = corpus.capture_gap_warning(
+                    name, as_of, first["effective_start"],
+                    conn.execute(f"SELECT text_content FROM {al}.provision_versions "
+                                 "WHERE id=?", (first["id"],)).fetchone()[0])
+            else:
+                as_of_note = (f"No version of {citation} held here was in force on {as_of}. "
+                              "The text below is not the text for that date.")
         if ver is None:
             # the row in force today is current_version_id, not the open row:
             # a posted future version is open and not yet the law (Stage 2
@@ -1700,6 +1741,8 @@ def _prov_page(request: Request, name: str, citation: str, canon: str,
         meta = [f"<b>{html.escape(window)}</b>"]
         if prov["status"] != "active":
             meta.append(f"<b>Status</b> {html.escape(prov['status'])}")
+        if as_of_note:
+            since += f'<p class="date-warning">{html.escape(as_of_note)}</p>'
         # Stage 2 derived DB: an estimated or floored date carries its warning
         date_warning = corpus.version_date_warning(ver)
         if date_warning:
@@ -1756,7 +1799,7 @@ def _prov_page(request: Request, name: str, citation: str, canon: str,
             # the definitions in force on the date the page shows: the date
             # asked when a version covers it, else today (the page then shows
             # the current text)
-            dated = (re.fullmatch(r"\d{4}-\d{2}-\d{2}", as_of or "") is not None
+            dated = (bool(as_of)
                      and (ver["effective_start"] or "") <= as_of
                      and (ver["effective_end"] is None or as_of < ver["effective_end"]))
             in_force = blocks[0]["text"] if blocks and len(blocks) > 1 else text
@@ -2057,7 +2100,7 @@ def _roman_int(s: str) -> int:
 def _title_key(num: str) -> str:
     """'04.1' and '4.1' are the same title, as '09-03' and '9-03' are the
     same chapter."""
-    return ".".join(str(int(p)) if p.isdigit() else p.lower()
+    return ".".join(str(int(p)) if _is_num(p) else p.lower()
                     for p in num.split("."))
 
 
@@ -2701,8 +2744,8 @@ def _opinion_page(conn, request: Request, row) -> Response:
 <p class="meta cites">{_cites_line(conn, oid)}</p>
 <p class="meta">{' · '.join(meta)}</p>
 <div class="counts">
-  Cited by <a href="{canon}/citing">{cited_by_n} opinion{'s' if cited_by_n != 1 else ''}</a>
-  · Cites <a href="{canon}/cited">{cites_out_n} authorit{'ies' if cites_out_n != 1 else 'y'}</a>
+  Cited by <a href="{html.escape(opinion_url(conn, oid, 'citing'))}">{cited_by_n} opinion{'s' if cited_by_n != 1 else ''}</a>
+  · Cites <a href="{html.escape(opinion_url(conn, oid, 'cited'))}">{cites_out_n} authorit{'ies' if cites_out_n != 1 else 'y'}</a>
 </div>
 {web_templates.render_body(_strip_duplicate_caption(row['text_content'], row['case_name_full'] or row['case_name']), _opinion_tables(conn, oid), _citation_dicts(conn, oid))}
 {f'<p class="srcs">Source: {" · ".join(srcs)}</p>' if srcs else ''}
@@ -2714,13 +2757,14 @@ def _opinion_page(conn, request: Request, row) -> Response:
 
 
 def _disambiguation(conn, request: Request, cite: str, rows,
-                    frags: dict[int, str] | None = None) -> Response:
+                    frags: dict[int, str] | None = None,
+                    sub: str | None = None) -> Response:
     items = []
     for r in rows:
         canon = canonical_path(conn, r["id"])
         frag = (frags or {}).get(r["id"], "")
         items.append(
-            f'<li><a href="{canon}?id={r["id"]}{frag}">'
+            f'<li><a href="{canon}{"/" + sub if sub else ""}?id={r["id"]}{frag}">'
             f'{html.escape(r["case_name"])}</a> '
             f'<span class="meta">({html.escape(r["date_filed"])})</span></li>')
     body = (f"<p>More than one opinion is printed at "
@@ -2760,12 +2804,13 @@ def _id_redirect(request: Request, opinion_id: int,
         if conn.execute("SELECT 1 FROM opinions WHERE id = ?",
                         (opinion_id,)).fetchone() is None:
             return _not_found(request, f"id{opinion_id}")
-        path = canonical_path(conn, opinion_id)
+        path = opinion_url(conn, opinion_id, sub)
+        bare = canonical_path(conn, opinion_id)
     finally:
         conn.close()
-    if path == f"/cite/id{opinion_id}":     # no primary cite: nothing to go to
+    if bare == f"/cite/id{opinion_id}":     # no primary cite: nothing to go to
         return _not_found(request, f"id{opinion_id}")
-    return _redirect(path + (f"/{sub}" if sub else ""))
+    return _redirect(path)
 
 
 def _serve_cite(request: Request, cite: str, current_path: str) -> Response:
@@ -2776,16 +2821,16 @@ def _serve_cite(request: Request, cite: str, current_path: str) -> Response:
         if not rows:
             return _not_found(request, cite)
         want_id = request.query_params.get("id")
-        if want_id and want_id.isdigit():
+        if _is_num(want_id):
             picked = [r for r in rows if r["id"] == int(want_id)]
             if picked:
                 return _opinion_page(conn, request, picked[0])
         if len(rows) > 1:
             return _disambiguation(conn, request, cite, rows)
         row = rows[0]
-        canon = canonical_path(conn, row["id"])
-        if current_path != canon:
-            return _redirect(canon)
+        if current_path != canonical_path(conn, row["id"]):
+            # reached by a cite only it holds; its primary may still be shared
+            return _redirect(opinion_url(conn, row["id"]))
         return _opinion_page(conn, request, row)
     finally:
         conn.close()
@@ -2804,7 +2849,7 @@ def _link_list(conn, oids: list[int], mark=None) -> str:
             (oid,)).fetchone()
         if r is None:
             continue
-        canon = canonical_path(conn, r["id"])
+        canon = html.escape(opinion_url(conn, r["id"]))
         items.append(f'<li><a href="{canon}">{html.escape(r["case_name"])}</a> '
                      f'<span class="meta">({html.escape(r["date_filed"])}) — '
                      f'{_cites_line(conn, r["id"])}</span>'
@@ -2924,9 +2969,14 @@ def _authority_sections(conn, oid: int) -> str:
     case list (which cited_by alone can't provide)."""
     by_type: dict[str, list[str]] = {}
     for r in conn.execute(
-            "SELECT DISTINCT cite_type, normalized FROM text_citations "
+            "SELECT DISTINCT cite_type, normalized, jurisdiction FROM text_citations "
             "WHERE opinion_id = ? AND cite_type != 'case'", (oid,)):
-        by_type.setdefault(r["cite_type"], []).append(r["normalized"])
+        ctype = r["cite_type"]
+        # Pub. L. and Stat. cites go with the U.S.C. cites under Statutes; the
+        # session-law section is North Dakota's (JT 2026-12-21)
+        if ctype == "session_law" and r["jurisdiction"] == "us":
+            ctype = "statute"
+        by_type.setdefault(ctype, []).append(r["normalized"])
     if by_type.get("constitution"):
         try:  # 1889-numbering crosswalk lives in the const corpus DB
             corpus.attach_corpora(conn, read_only=True)
@@ -3004,9 +3054,14 @@ def _sub_page(request: Request, cite: str, direction: str) -> Response:
         rows = _rows_for_cite(conn, cite)
         if not rows:
             return _not_found(request, cite)
-        row = rows[0]
+        want_id = request.query_params.get("id")
+        picked = ([r for r in rows if r["id"] == int(want_id)]
+                  if _is_num(want_id) else [])
+        if not picked and len(rows) > 1:
+            return _disambiguation(conn, request, cite, rows, sub=direction)
+        row = picked[0] if picked else rows[0]
         oid = row["id"]
-        canon = canonical_path(conn, oid)
+        canon = html.escape(opinion_url(conn, oid))
         if direction == "citing":
             col_match, col_get = "cited_opinion_id", "citing_opinion_id"
             label = "Opinions citing"
@@ -3037,10 +3092,10 @@ def _sub_page(request: Request, cite: str, direction: str) -> Response:
         if pages > 1:
             parts = []
             if pageno > 1:
-                parts.append(f'<a href="{canon}/{direction}?page={pageno-1}">← newer</a>')
+                parts.append(f'<a href="{html.escape(opinion_url(conn, oid, direction, pageno - 1))}">← newer</a>')
             parts.append(f"page {pageno} of {pages}")
             if pageno < pages:
-                parts.append(f'<a href="{canon}/{direction}?page={pageno+1}">older →</a>')
+                parts.append(f'<a href="{html.escape(opinion_url(conn, oid, direction, pageno + 1))}">older →</a>')
             pager = f'<p class="pager">{" · ".join(parts)}</p>'
         sections = cases_h2 = ""
         if direction == "cited":
@@ -3244,20 +3299,6 @@ def _may_hold_page(text: str, first: int, pin: int) -> bool:
     return not (len(text) < _ONE_PAGE_CHARS and pin >= first + 2)
 
 
-def _opinion_path(conn, oid: int) -> str:
-    """canonical_path, plus '?id=' when that path is itself a shared page
-    (the opinion's primary cite is printed with another opinion's)."""
-    path = canonical_path(conn, oid)
-    row = conn.execute(
-        "SELECT citation FROM citations WHERE opinion_id=? AND is_primary=1",
-        (oid,)).fetchone()
-    if row is not None and conn.execute(
-            "SELECT COUNT(*) FROM citations WHERE citation=?",
-            (row["citation"],)).fetchone()[0] > 1:
-        path += f"?id={oid}"
-    return path
-
-
 def _rule_fragment(citation: str, q: str) -> str:
     """'#b-1' for 'N.D.R.Crim.P. 11(b)(1)' when the rule's current text
     carries that subdivision anchor; the deepest anchored prefix of the
@@ -3339,9 +3380,9 @@ def register(mcp, db_path=None) -> None:
                     return _disambiguation(
                         conn, request, cite, rows,
                         {r["id"]: _opinion_fragment(conn, r, q) for r in rows})
-                return _redirect(_opinion_path(conn, row["id"])
+                return _redirect(opinion_url(conn, row["id"])
                                  + _opinion_fragment(conn, row, q))
-            return _redirect(canonical_path(conn, rows[0]["id"])
+            return _redirect(opinion_url(conn, rows[0]["id"])
                              + _opinion_fragment(conn, rows[0], q))
         finally:
             conn.close()
@@ -3353,6 +3394,15 @@ def register(mcp, db_path=None) -> None:
     @mcp.custom_route("/cite", methods=["GET"])
     async def cite_query(request: Request) -> Response:
         return await _resolve_free(request, request.query_params.get("q", ""))
+
+    def _redirect_dated(request: Request, url: str) -> Response:
+        """A redirect that keeps the date asked for: '/rule/civ/56?as_of=…'
+        used to land on the current text."""
+        as_of = request.query_params.get("as_of", "")
+        if as_of and _is_iso_date(as_of):
+            path, _, frag = url.partition("#")
+            url = f"{path}?as_of={as_of}" + (f"#{frag}" if frag else "")
+        return _redirect(url)
 
     def _alias_redirect(kind: str, params: dict, sub: str | None) -> str | None:
         """Legacy/mirror rule slugs ('/rule/civ/56') 301 to the canonical
@@ -3388,7 +3438,7 @@ def register(mcp, db_path=None) -> None:
         async def prov(request: Request) -> Response:
             alias = _alias_redirect(kind, request.path_params, None)
             if alias:
-                return _redirect(alias)
+                return _redirect_dated(request, alias)
             if chaptered and "-" not in request.path_params["section"]:
                 # one component: a title ('/ndcc/12.1', '/ndac/75')
                 page_ = _code_title_page(request, _KIND_CODE[kind],
@@ -3408,7 +3458,7 @@ def register(mcp, db_path=None) -> None:
                 target = _jud_conduct_redirect(_rule_cite_from_params(
                     request.path_params))
                 if target:
-                    return _redirect(target)
+                    return _redirect_dated(request, target)
             spec = _prov_spec(kind, request.path_params)
             if spec is None:
                 return _not_found(request, request.url.path)
@@ -3418,7 +3468,7 @@ def register(mcp, db_path=None) -> None:
             sub = request.path_params["sub"]
             alias = _alias_redirect(kind, request.path_params, sub)
             if alias:
-                return _redirect(alias)
+                return _redirect_dated(request, alias)
             if chaptered:
                 entry = _chapter_in_path(kind, request.path_params)
                 if entry is not None:
@@ -3538,7 +3588,7 @@ def register(mcp, db_path=None) -> None:
             async def reporter_page(request: Request) -> Response:
                 vol = request.path_params["vol"]
                 pg = request.path_params["page"]
-                if not (vol.isdigit() and pg.isdigit()):
+                if not (_is_num(vol) and _is_num(pg)):
                     return _not_found(request, f"{fam}/{vol}/{pg}")
                 cite = f"{int(vol)} {series} {int(pg)}"
                 return _serve_cite(request, cite, request.url.path)
@@ -3547,7 +3597,7 @@ def register(mcp, db_path=None) -> None:
                 vol = request.path_params["vol"]
                 pg = request.path_params["page"]
                 sub = request.path_params["sub"]
-                if not (vol.isdigit() and pg.isdigit()) or sub not in (
+                if not (_is_num(vol) and _is_num(pg)) or sub not in (
                         "citing", "cited"):
                     return _not_found(request, f"{fam}/{vol}/{pg}/{sub}")
                 cite = f"{int(vol)} {series} {int(pg)}"
@@ -3589,7 +3639,7 @@ def register(mcp, db_path=None) -> None:
             target = _jud_conduct_redirect(
                 f"{corpus.JUD_CONDUCT_PREFIX} {jm.group(1)}")
             if target:
-                return _redirect(target)
+                return _redirect_dated(request, target)
         return _not_found(request, token)
 
     @mcp.custom_route("/{token}/{sub}", methods=["GET"])
