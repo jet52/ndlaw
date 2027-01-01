@@ -979,7 +979,8 @@ def render_body(text: str, tables: dict | None = None, cite_rows=None) -> str:
             if meta and meta["layout"] == "prose" and meta["render_html"]:
                 out.append(f'<div class="tblwrap"{aid}>{meta["render_html"]}</div>')
                 continue
-            out.append(f'<pre class="tbl"{aid}>{html.escape(body_blk)}</pre>')
+            cells = _CRITIC_DEL.sub(r"<del>\1</del>", html.escape(body_blk))   # a figure the print strikes through
+            out.append(f'<pre class="tbl"{aid}>{cells}</pre>')
             continue
 
         in_sec = next((k for k, (h, _, end) in enumerate(sections)

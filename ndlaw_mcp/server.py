@@ -26,7 +26,7 @@ from .resolve import (KIND_TO_CORPUS, attached_corpora as _attached_corpora, bes
                       name_from as _name_hint, pick_by_name as _pick_by_name,
                       rows_for_citation as _rows_for_citation,
                       strip_rule_pinpoint as _strip_rule_pinpoint)
-from . import toolargs
+from . import excerpts, toolargs
 from fastmcp.exceptions import ToolError
 from .db import DEFAULT_DB_PATH, get_connection
 
@@ -72,7 +72,8 @@ mcp = FastMCP(
         "reach back to 1997: recorded from the first capture of the compiled code "
         "(2003–2004 for most sections), and before it inferred where no indexed act "
         "touched the section, each with a date_basis and a warning where the date is "
-        "estimated or the start inferred), get_authority_history "
+        "estimated or the start inferred; some sections reach back further, to the "
+        "1961–1995 act that wrote the text), get_authority_history "
         "for its amendment history and dated versions, get_provision_xrefs for the cross-references between provisions "
         "(what a provision cites and everything that cites it, across corpora), "
         "search_authority for full-text search across these sources, and "
@@ -119,6 +120,11 @@ def tool(**kwargs):
     """``mcp.tool`` with the shared argument guard (toolargs.py) under it."""
     register = mcp.tool(**kwargs)
     return lambda fn: register(toolargs.guard(fn))
+
+
+def _passage(column: int, tokens: int = 40) -> dict[str, tuple]:
+    """The one excerpt most searches return, for ``excerpts.fetch``."""
+    return {"snippet": (column, ">>>", "<<<", "...", tokens)}
 
 
 def _fts(query: str) -> str:
@@ -730,9 +736,8 @@ def search_opinions(
     snippet_tokens = 20 if compact else 40
     conn = get_connection(DB_PATH, read_only=True)
     try:
-        sql = f"""
-            SELECT o.*, snippet(opinions_fts, 1, '>>>', '<<<', '...', {snippet_tokens}) as snippet,
-                   rank
+        sql = """
+            SELECT o.*, {excerpts}, rank
             FROM opinions_fts
             JOIN opinions o ON o.id = opinions_fts.rowid
             WHERE opinions_fts MATCH ?
@@ -752,7 +757,7 @@ def search_opinions(
         sql += " ORDER BY rank LIMIT ?"
         params.append(limit)
 
-        rows = conn.execute(sql, params).fetchall()
+        rows = excerpts.fetch(conn, sql, params, _passage(1, snippet_tokens), table="opinions_fts")
 
         results = []
         for row in rows:
@@ -2021,14 +2026,16 @@ def authoring_justice_on_issue(
     limit = min(limit, 50)
     conn = get_connection(DB_PATH, read_only=True)
     try:
-        rows = conn.execute(
-            """SELECT o.*, snippet(opinions_fts, 1, '>>>', '<<<', '...', 40) AS snippet
+        rows = excerpts.fetch(
+            conn,
+            """SELECT o.*, {excerpts}
                FROM opinions_fts
                JOIN opinions o ON o.id = opinions_fts.rowid
                WHERE opinions_fts MATCH ? AND o.author LIKE ?
                ORDER BY rank LIMIT ?""",
             (_fts(issue), f"%{justice}%", limit),
-        ).fetchall()
+            _passage(1), table="opinions_fts",
+        )
 
         total = conn.execute(
             """SELECT COUNT(*) AS n FROM opinions_fts
@@ -2104,7 +2111,7 @@ def search_boolean(
     conn = get_connection(DB_PATH, read_only=True)
     try:
         sql = """
-            SELECT o.*, snippet(opinions_fts, 1, '>>>', '<<<', '...', 40) AS snippet
+            SELECT o.*, {excerpts}
             FROM opinions_fts JOIN opinions o ON o.id = opinions_fts.rowid
             WHERE opinions_fts MATCH ?
         """
@@ -2125,21 +2132,20 @@ def search_boolean(
         original_fts = fts
         try:
             try:
-                rows = conn.execute(sql, params).fetchall()
+                rows = excerpts.fetch(conn, sql, params, _passage(1), table="opinions_fts")
             except sqlite3.OperationalError:
                 raise  # a rejected query: retrying it cannot help
             except sqlite3.DatabaseError as e:
-                # Not a syntax rejection. "database disk image is malformed"
-                # came back once (2026-12-22) from a file that matched its
-                # release checksum, so ask the same question again on a fresh
-                # connection before settling for a looser one. Logged because
-                # a recovered call looks clean in the tool log; the query
-                # itself is never logged.
+                # Not a syntax rejection, and not snippet()'s failure over a
+                # result set, which excerpts.fetch deals with. Ask the same
+                # question again on a fresh connection before settling for a
+                # looser one. Logged because a recovered call looks clean in
+                # the tool log; the query itself is never logged.
                 print(f"ndlaw-mcp: search_boolean: {type(e).__name__}: {e}; "
                       "retrying on a new connection", file=sys.stderr)
                 conn.close()
                 conn = get_connection(DB_PATH, read_only=True)
-                rows = conn.execute(sql, params).fetchall()
+                rows = excerpts.fetch(conn, sql, params, _passage(1), table="opinions_fts")
         except sqlite3.DatabaseError as e:  # OperationalError included
             if not isinstance(e, sqlite3.OperationalError):
                 print(f"ndlaw-mcp: search_boolean: retry failed: "
@@ -2150,7 +2156,7 @@ def search_boolean(
                         "translated_query": fts, "notes": notes}
             params[0] = fallback_fts
             try:
-                rows = conn.execute(sql, params).fetchall()
+                rows = excerpts.fetch(conn, sql, params, _passage(1), table="opinions_fts")
             except sqlite3.DatabaseError as e2:
                 return {"error": f"Both the translated and fallback queries failed: {e2}",
                         "translated_query": fallback_fts, "notes": notes}
@@ -2218,7 +2224,7 @@ def search_faceted(
         params: list = []
         if query:
             sql = """
-                SELECT o.*, snippet(opinions_fts, 1, '>>>', '<<<', '...', 40) AS snippet
+                SELECT o.*, {excerpts}
                 FROM opinions_fts JOIN opinions o ON o.id = opinions_fts.rowid
                 WHERE opinions_fts MATCH ?
             """
@@ -2255,7 +2261,8 @@ def search_faceted(
         params.append(limit)
 
         try:
-            rows = conn.execute(sql, params).fetchall()
+            rows = (excerpts.fetch(conn, sql, params, _passage(1), table="opinions_fts") if query
+                    else conn.execute(sql, params).fetchall())
         except sqlite3.OperationalError as e:
             return [{"error": f"Query rejected: {e}"}]
 
@@ -3642,6 +3649,7 @@ def get_provision_xrefs(
             "references to provisions not in the corpus (incl. official-source "
             "danglers preserved verbatim). Use lookup_authority to read any "
             "referenced provision."
+            + (" " + corpus.PRE_1997_COVERAGE if as_of_date and as_of_date < corpus.FLOOR_1997 else "")
         )
         return result
     finally:
@@ -4017,9 +4025,9 @@ def lookup_authority(citation: str, as_of_date: str | None = None,
             # text served is that earliest version (with a warning); its
             # definitions are taken for the same date, not for a date on which
             # the corpus holds nothing.
-            defs_date = as_of_date
+            defs_date = corpus.definitions_date(row, as_of_date)
             start = result.get("effective_start")
-            if as_of_date and start and start > as_of_date:
+            if as_of_date and start and start > as_of_date and start > defs_date:
                 defs_date = start
             governing = defterms.governing(
                 conn, alias, row["citation"].split(" § ", 1)[1],
@@ -4027,6 +4035,9 @@ def lookup_authority(citation: str, as_of_date: str | None = None,
             if governing and governing["count"]:
                 if defs_date != as_of_date:
                     governing["as_of_note"] = (
+                        f"Definitions are those held for {defs_date}, not {as_of_date}: few definitions "
+                        "are held for a date before 1997, and these may have been different then."
+                        if defs_date == corpus.FLOOR_1997 and defs_date != start else
                         f"Definitions are those in force on {defs_date}, the start of the earliest "
                         f"captured version of this section served here, not on {as_of_date}.")
                 result["defined_terms"] = governing
@@ -4582,8 +4593,7 @@ def search_authority(
             # comes back unmarked, so fall back to the best-scoring column.
             sql = (
                 f"SELECT p.citation, p.heading, v.effective_start, v.effective_end, "
-                f"       snippet(f.provisions_fts, 2, '>>>', '<<<', '…', 40) AS excerpt, "
-                f"       snippet(f.provisions_fts, -1, '>>>', '<<<', '…', 40) AS excerpt_any "
+                f"       {{excerpts}} "
                 f"FROM {q}provisions_fts f "
                 f"JOIN {q}provision_versions v ON v.id = f.rowid "
                 f"JOIN {q}provisions p ON p.id = v.provision_id "
@@ -4591,7 +4601,10 @@ def search_authority(
                 f"ORDER BY rank LIMIT ?"
             )
             try:
-                rows = conn.execute(sql, params).fetchall()
+                rows = excerpts.fetch(
+                    conn, sql, params,
+                    {"excerpt": (2, ">>>", "<<<", "…", 40), "excerpt_any": (-1, ">>>", "<<<", "…", 40)},
+                    table="f.provisions_fts", source=f"{q}provisions_fts f")
             except sqlite3.OperationalError as e:
                 return {"error": f"search failed for corpus {name}: {e}"}
             per_corpus[name] = [{
@@ -4619,6 +4632,8 @@ def search_authority(
             "corpora_searched": list(attached),
             "count": len(hits),
             "results": hits,
+            **({"coverage_note": corpus.PRE_1997_COVERAGE}
+               if as_of_date and as_of_date < corpus.FLOOR_1997 and "ndcc" in attached else {}),
         }
     finally:
         conn.close()
@@ -5292,8 +5307,13 @@ def check_draft(
                             "first_captured": cap,
                             "reason": "the quotation matches, but the text held for "
                                       f"{as_of_date} was first captured on {cap} and is served for "
-                                      "earlier dates only because no act in the session-law index "
-                                      "touched the section before then. Confirm against the session laws.",
+                                      "earlier dates only because "
+                                      + (f"{prov['source_authority']}, as read by machine from the printed "
+                                         "volume, has the same words and no later act was found to change "
+                                         "them before then."
+                                         if "act-1961-95:" in (corpus._row_get(prov, "loader_flags") or "") else
+                                         "no act in the session-law index touched the section before then.")
+                                      + " Confirm against the session laws.",
                         })
                         continue
                     quotes_clear += 1
@@ -5301,6 +5321,11 @@ def check_draft(
                 # Provision miss: retry every other captured version — a hit
                 # means the draft quotes text that has since been amended.
                 drifted = None
+                # the text compared is itself inferred before its first capture: say so
+                cap = (corpus.inferred_floor_of(prov) if cite["kind"] != "case" else None)
+                inferred = (f" The text held for {as_of_date} was first captured on {cap} and its use for an "
+                            "earlier date is an inference: confirm against the session laws."
+                            if cap and as_of_date and as_of_date < cap else "")
                 if cite["kind"] != "case":
                     prov = auth_provisions[attributed_to]
                     rule_no = rule_blocks.get(attributed_to, (None,))[0]
@@ -5327,7 +5352,8 @@ def check_draft(
                         + (f" The matched version is a recital: the existing law as "
                            f"{corpus.recital_of(drifted)['act']} printed it"
                            + (", confirmed by no other source." if corpus.recital_of(drifted)["unverified"] else ".")
-                           if corpus.recital_of(drifted) else ""),
+                           if corpus.recital_of(drifted) else "")
+                        + inferred,
                         attributed_to=target_label,
                         quote=qt["quote"][:200],
                         matched_version={
@@ -5344,7 +5370,7 @@ def check_draft(
                         "S1", "misquotation",
                         f"The quotation attributed to {target_label} is not a "
                         "verbatim match — see the word-level differences (or "
-                        "the attribution heuristic picked the wrong cite).",
+                        "the attribution heuristic picked the wrong cite)." + inferred,
                         attributed_to=target_label,
                         quote=qt["quote"][:200],
                         similarity=loc.get("similarity"),
@@ -5501,12 +5527,12 @@ def search_ag_opinions(
         return _AG_NOT_INSTALLED
     try:
         sql = """
-            SELECT a.*, snippet(ag_opinions_fts, 2, '>>>', '<<<', '...', 40) AS snippet, rank
+            SELECT a.*, {excerpts}, rank
             FROM ag_opinions_fts
             JOIN ag_opinions a ON a.id = ag_opinions_fts.rowid
             WHERE ag_opinions_fts MATCH ?
         """
-        params: list = [_fts(query)]
+        params: list = [ag_corpus.search_expr(_fts(query))]
         if opinion_type:
             sql += " AND a.type_code = ?"
             params.append(opinion_type.strip().upper()[:1])
@@ -5516,7 +5542,7 @@ def search_ag_opinions(
         sql += " ORDER BY rank LIMIT ?"
         params.append(limit)
         out = []
-        for r in conn.execute(sql, params):
+        for r in excerpts.fetch(conn, sql, params, _passage(2), table="ag_opinions_fts"):
             d = _ag_opinion_summary(r)
             d["snippet"] = r["snippet"]
             out.append(d)
@@ -5783,7 +5809,7 @@ def search_jeac_opinions(query: str, year: int | None = None, limit: int = 20) -
         return _JEAC_NOT_INSTALLED
     try:
         sql = """
-            SELECT j.*, snippet(jeac_opinions_fts, 2, '>>>', '<<<', '...', 40) AS snippet, rank
+            SELECT j.*, {excerpts}, rank
             FROM jeac_opinions_fts
             JOIN jeac_opinions j ON j.id = jeac_opinions_fts.rowid
             WHERE jeac_opinions_fts MATCH ?
@@ -5795,7 +5821,7 @@ def search_jeac_opinions(query: str, year: int | None = None, limit: int = 20) -
         sql += " ORDER BY rank LIMIT ?"
         params.append(limit)
         out = []
-        for r in conn.execute(sql, params):
+        for r in excerpts.fetch(conn, sql, params, _passage(2), table="jeac_opinions_fts"):
             d = _jeac_opinion_summary(r)
             d["snippet"] = r["snippet"]
             out.append(d)

@@ -129,8 +129,11 @@ def _split(grid: list[list[str]]):
     # (2026-08-17: the four archive-table splices of the quote reflow are
     # data-first tables — a net-income computation, a jury vote tally)
     lead_empty = bool(body) and ncol > 1 and not any(c.strip() for c in body[0])
+    # TWO empty rows say it outright, for a headerless table whose first real
+    # row is all words (2026-12-31: a parking ordinance's use / spaces columns)
+    headerless = lead_empty and len(body) > 2 and not any(c.strip() for c in body[1])
     body = [r for r in body if any(c.strip() for c in r)] or body
-    if lead_empty and body and any(re.search(r"\d", c) for c in body[0]):
+    if lead_empty and body and (headerless or any(re.search(r"\d", c) for c in body[0])):
         # …and only when the first REAL row is data (carries a digit): an
         # empty spacer above a worded header row (8132's elector list) is
         # still a spacer

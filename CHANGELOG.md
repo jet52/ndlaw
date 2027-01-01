@@ -8,6 +8,136 @@ repository is the serve-only runtime and its deployment/auto-update tooling.
 Per-release database corrections are summarized in the corresponding GitHub
 Release notes. This repository does not carry the development-correction history.
 
+## v4.7.0 — 2026-12-31
+
+**The opinions, in total.** The corpus holds 20,191 opinions (20,189 in v4.6.0), with
+128,043 citation links between them. Three opinions were added, two entries for one
+opinion (*White v. Lauder*, 10 N.D. 400) became one, and the text of 8,821 changed in some way.
+
+**Century Code text back to the act that wrote it.** For 1,468 sections, 974 of
+them in force today in the same words, the text now carries the date and citation of the act of
+1961–1995 that set it out, where before it was dated only from January 1, 1997. A
+lookup of N.D.C.C. § 39-05-33 for 1980 now answers with the text of S.L. 1975,
+ch. 106. A section qualifies only if the act, as printed in the session laws, has
+the same words as the compiled Code. The acts were read by machine from scanned
+volumes, which do not include the special sessions of 1981, 1991 and 1994, so a
+later act can be missed; each answer says so. `check_draft` will not verify a
+quotation on this basis for a date before the Code text was first captured.
+Most sections are still held only from 1997, and a search for an earlier date
+says that it covers few.
+
+**Century Code and Administrative Code repairs.** In 174 Century Code sections, versions that
+printed two dated texts together, or began on the wrong date, were corrected. Among
+them are the main sales and use tax sections, whose 2005 rewrite is now dated October 1,
+2005, with the text before it served for earlier dates. For
+July 2009, § 53-06.1-12 says that the text is not held, and so do the two "tax imposed"
+sections, §§ 57-39.2-02.1 and 57-40.2-02.1, for July 2001 through June 2002. For some
+dates §§ 15.1-27-35.3, 53-06.2-11 and 57-40.6-02 are given from the acts themselves, and say so. About 270
+lines missing from Administrative Code tables and charts were restored, among them listed
+wastes and air-quality limits, and about 610 section headings that had been cut short were
+completed. Subscripts lost from about 350 lines are back, written on the line ("PM2.5").
+The lottery prize limits in N.D.A.C. § 10-16-13-04 now give the text in force since
+September 1, 2026.
+
+**Administrative Code through January 1, 2027.** The January 2027 supplement is in: 86 sections
+amended, 20 new and 4 repealed. The new sections include rules for onsite wastewater treatment
+systems (N.D.A.C. ch. 33.1-21-01). A lookup for an earlier date gives the earlier text.
+
+**Phrase search across page breaks and footnotes.** A search of the court, Attorney General
+or judicial ethics opinions for an exact phrase now finds it where a page break, paragraph
+number or footnote call falls inside it. Before, the
+number in the marker counted as a word, and nearly every such phrase was missed.
+Search excerpts no longer show those markers; the opinions themselves still do.
+
+**Opinions.** Votes were added to 1,427 opinions before 1997 that had none, more than 550 of them from the
+signatures on the Court's original typescripts; 28 opinions of those years still have none. Votes before 1997 were also re-read: about 600 records corrected, about 180 of them from the same typescripts, and 348
+opinions whose lead has no plain majority now say whether it is a plurality. The
+disposition is filled in for 251 opinions, most of them attorney-discipline
+cases. About 1,550 wrong words and scanning errors were corrected in 576
+opinions, and 41 filing dates of 1891–1918 were corrected from the Clerk's files.
+In 1,364 opinions of 1997–2019, about 6,000 stray, misread or missing punctuation
+marks were corrected against the court's own copies, and in 320 of those years'
+opinions about 400 wrong words, names, section numbers and citations. In 44 more
+repairs, passages that had been lost, stored twice or stored out of order were set
+right. In 520 opinions, nearly all of 1890–1901, about 5,000 more scanning errors
+were corrected to the N.D. Reports, and the printer's own misprints are noted; about 300
+more were corrected in 248 other opinions before 1997. That
+work goes on: other misreadings remain in the opinions of those years.
+
+**Italics.** In 464 opinions of 1997–2019, a missing or stray mark had reversed the italics
+for part of a paragraph. They now follow the court's own copy.
+
+**A second round on the opinions.** About 10,600 more corrections were made in 4,247
+opinions. Most restore punctuation, italics and misread words, chiefly in the
+opinions of 1890–1909 and of 1997 and later. In 887 opinions of the 1940s through the
+1970s, single and double quotation marks again show which words are a quotation within
+a quotation. The author, votes or panel was corrected in 25 opinions. Nearly every
+correction follows a printed or official source, but only samples were checked a second time.
+
+- *Clark v. Wild Rose Special School District No. 90*, 47 N.D. 297 (1921), now remands
+  "for further proceedings not inconsistent with this opinion," as the N.D. Reports and
+  the Court's own judgment have it. The North Western Reporter instead has "with directions to
+  enter judgment for the plaintiff," and so did this database.
+- Two reporter citations were attached to the wrong case. 742 N.W.2d 839 is *State v.
+  Skarsgard*, 2007 ND 174, and 756 N.W.2d 548 is *State v. Torkelsen*, 2008 ND 137.
+- Three short opinions, each hidden behind a companion case on the same page, were added:
+  *Northern Pacific Railroad v. Barnes*, 2 N.D. 395 (1892); *Cass County v. Certain Lands
+  of Roberts*, 7 N.D. 600 (1898); and *Hawkins v. Sinclair*, 24 N.D. 325 (Nov. 20, 1912).
+- Every opinion was compared with the scanned reporters for text the database lacked, and about
+  14,900 words were restored in 60 opinions. *Youmans v. Hanna*, 35 N.D. 479, now includes its second
+  decision, 161 N.W. 797 (March 15, 1917). *McCann v. Mortgage, Bank & Investment Co.*, 3 N.D. 172, and *Beyer
+  v. North American Coal & Mining Co.*, 37 N.D. 319, are complete again, nine opinions have back
+  footnotes that had been lost, and 27 have back lines skipped in copying. Omissions of a few words
+  may remain.
+- North Western Reporter citations were added to 32 opinions of 2017–2019.
+- Five tables in 2013 ND 86 that had only been described are now given in full.
+- About 95 tables, whose cells had been stored one to a line, are tables again, and quotations
+  printed side by side, as in *State v. Hilling*, 219 N.W.2d 164, can be read in order. Footnotes
+  that had lost their number or place were repaired in 19 opinions.
+- Justice VandeWalle's name is one word everywhere, as the Court spells it. A search for
+  it now finds about 2,460 more opinions.
+
+**Attorney General opinions.** Two opinions are new, 2026-SO-41 and 2026-SO-42 (6,782 held). Thirty-five opinions were corrected against their
+page images, among them ten of 2025 and a letter of February 8, 1982, whose
+holding had been garbled. A search for an opinion number now finds it whether
+the letter O was printed as a letter or, as the Attorney General sometimes did, as
+a zero.
+
+**Rehearing dates and docket numbers.** The date of the ruling on rehearing was
+added to 1,371 opinions, most of them denials before 1946, from the N.D. Reports,
+West's captions and the Clerk's files; 3,069 opinions now carry one. Where the
+order in the Clerk's file clearly bears another date than the printed one, the
+Clerk's date is generally used. Some dates rest on one printed source and may be off by a few days.
+Docket numbers from the Clerk's files were added to 3,191 opinions of
+1890–1925, and one wrong number was corrected (*Minnesota Mutual Life Insurance
+v. Tagus State Bank*, 34 N.D. 566).
+
+**Four opinions as the Court corrected them.** 2019 ND 183, 2020 ND 201, 2021 ND
+183 and 2021 ND 210 now carry corrections the Clerk recorded after filing. The
+first two were also reset in full from the Court's own copies.
+
+**The Court's final pages, 1959–1996.** The Court sometimes replaced pages of an opinion after
+filing it, and the bound North Western Reporter sometimes printed the page withdrawn. *Johnson v.
+Estate of Zent*, 459 N.W.2d 795 (1990), *Nelson v. Trinity Medical Center*, 419 N.W.2d 886 (1988),
+and *Hunt Oil Co. v. Kerbaugh*, 283 N.W.2d 131 (1979), now follow the Court's substituted pages,
+and a note on each gives the withdrawn wording. *First Trust Co. v. Conway*, 423 N.W.2d 795 (1988), now says, as the Court's corrected page does, that
+"future disciplinary proceedings" are beyond the scope of the probate; the bound volume lacks "future."
+In all, 65 opinions were corrected from the Court's typed
+originals or its web pages. For 174 opinions of 1959–1996, those four among them, the record now shows the
+date the Court or its Clerk changed the opinion. Some others of these years were corrected after filing and do not say so yet.
+
+**Bench lines and two opinions.** In 121 opinions before 1997, the line naming a
+judge who sat in another's place now reads as the court printed it, without the
+given names and titles West added. *Werth v. Willer*, 64 N.D. 119, and *Al G.
+Barnes Amusement Co. v. District Court*, 66 N.D. 727, now follow the N.D. Reports
+at four places where the stored text departed from it.
+
+**Searches that joined several "near" conditions.** About 2 percent of Boolean
+searches joining two or more proximity conditions with OR failed inside SQLite and were
+answered with a stricter, literal search, which often found nothing. They are
+now answered as written. The same repair covers the other searches that return
+excerpts.
+
 ## v4.6.0 — 2026-12-23
 
 **Opinions through 2026 ND 239.** Twelve opinions filed December 23, 2026

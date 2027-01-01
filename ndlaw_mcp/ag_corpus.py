@@ -70,11 +70,48 @@ def twin_number(opinion_number: str) -> str | None:
     return f"{year}-{other}-{num}"
 
 
+_ZERO_NUM = r"(\d{2}|\d{4})-[Oo0]-(\d{1,3})"
+
+
+def zero_as_o(opinion_number: str) -> str | None:
+    """'2016-0-06' (digit zero) -> '2016-O-06'; None for any other shape."""
+    m = re.fullmatch(_ZERO_NUM, (opinion_number or "").strip())
+    return f"{m[1]}-O-{m[2]}" if m and "-0-" in opinion_number else None
+
+
+def search_expr(fts: str) -> str:
+    """Let an open-records number in an FTS5 expression match both spellings.
+
+    The AG sometimes printed a digit zero for the letter O ('2016-0-06'), and the stored
+    text keeps what the page prints, so a search for either form looks for both (JT
+    2026-12-28). A number inside a longer quoted phrase is left alone. FTS5 takes no
+    parentheses beside an implicit AND, so a run of plain terms is joined explicitly.
+    """
+    num = re.compile(f'"{_ZERO_NUM}"')
+    if not num.search(fts) or "NEAR" in fts:
+        return fts
+    out: list[str] = []
+    run: list[str] = []
+    for t in re.findall(r'"(?:[^"]|"")*"\*?|[()]|[^\s()"]+', fts) + [None]:
+        if t is not None and t not in ("(", ")", "AND", "OR", "NOT"):
+            m = num.fullmatch(t)
+            run.append(f'("{m[1]}-O-{m[2]}" OR "{m[1]}-0-{m[2]}")' if m else t)
+            continue
+        if run:
+            out.append(run[0] if len(run) == 1 else "(" + " AND ".join(run) + ")")
+            run = []
+        if t is not None:
+            out.append(t)
+    return " ".join(out)
+
+
 def find_opinion(conn: sqlite3.Connection, opinion_number: str, *,
                  table: str = "ag_opinions", cols: str = "*") -> sqlite3.Row | tuple | None:
     """The row for an AG opinion number in any form `cite_key` normalizes, falling
-    back to its O/SO twin (`twin_number`) when the form given is not stored."""
-    for num in (opinion_number, twin_number(cite_key(opinion_number))):
+    back to its O/SO twin (`twin_number`), or to the letter O where the number is
+    written with a digit zero (`zero_as_o`), when the form given is not stored."""
+    zero = zero_as_o(cite_key(opinion_number))
+    for num in (opinion_number, twin_number(cite_key(opinion_number)), zero, twin_number(zero or "")):
         if not num:
             continue
         row = conn.execute(
@@ -262,34 +299,10 @@ def create_ag_schema(conn: sqlite3.Connection) -> None:
 
         CREATE INDEX IF NOT EXISTS idx_ag_changelog_batch ON changelog(batch);
 
-        -- FTS over opinion text + number/requestor. External-content, kept in
-        -- sync by triggers (mirrors opinions_fts).
-        CREATE VIRTUAL TABLE IF NOT EXISTS ag_opinions_fts USING fts5(
-            opinion_number,
-            issued_to,
-            text_content,
-            content='ag_opinions',
-            content_rowid='id',
-            tokenize='porter unicode61'
-        );
-
-        CREATE TRIGGER IF NOT EXISTS ag_opinions_ai AFTER INSERT ON ag_opinions BEGIN
-            INSERT INTO ag_opinions_fts(rowid, opinion_number, issued_to, text_content)
-            VALUES (new.id, new.opinion_number, COALESCE(new.issued_to,''), COALESCE(new.text_content,''));
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS ag_opinions_ad AFTER DELETE ON ag_opinions BEGIN
-            INSERT INTO ag_opinions_fts(ag_opinions_fts, rowid, opinion_number, issued_to, text_content)
-            VALUES ('delete', old.id, old.opinion_number, COALESCE(old.issued_to,''), COALESCE(old.text_content,''));
-        END;
-
-        CREATE TRIGGER IF NOT EXISTS ag_opinions_au AFTER UPDATE ON ag_opinions BEGIN
-            INSERT INTO ag_opinions_fts(ag_opinions_fts, rowid, opinion_number, issued_to, text_content)
-            VALUES ('delete', old.id, old.opinion_number, COALESCE(old.issued_to,''), COALESCE(old.text_content,''));
-            INSERT INTO ag_opinions_fts(rowid, opinion_number, issued_to, text_content)
-            VALUES (new.id, new.opinion_number, COALESCE(new.issued_to,''), COALESCE(new.text_content,''));
-        END;
     """)
+    # The search index, its content view and its triggers (rebuilds an index of an older form).
+    from . import search_index
+    search_index.AG.ensure(conn)
     # Additive migration: `resolution` was added after the first ag_cited_by_court
     # ships (CREATE TABLE IF NOT EXISTS won't alter an existing table).
     ag_cols = {r[1] for r in conn.execute("PRAGMA table_info(ag_opinions)")}

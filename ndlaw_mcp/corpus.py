@@ -1052,6 +1052,20 @@ def capture_gap_warning(corpus_kind: str, as_of_date: str, effective_start: str 
             f"the corpus records, which may not include every amendment.")
 
 
+FLOOR_1997 = "1997-01-01"
+PRE_1997_COVERAGE = ("Few N.D.C.C. sections are held for a date before 1997: only those whose text is dated to an "
+                     "earlier act. This is not a search of the whole Code as it then stood.")
+
+
+def definitions_date(row, as_of: str | None) -> str | None:
+    """The date to take a section's defined terms from. A row opened at its 1961-1995 act can be
+    asked for by a date at which most definition sections, still on the 1997 floor, are not held;
+    their 1997 text is used and the reader told."""
+    if as_of and as_of < FLOOR_1997 and "act-1961-95:" in (_row_get(row, "loader_flags") or ""):
+        return FLOOR_1997
+    return as_of
+
+
 def inferred_floor_of(row) -> str | None:
     """The ISO date of a version's first capture when the row opens at the 1997 floor by
     inference (``loader_flags`` ``floor-1997:cap<YYYYMMDD>``, JT 2026-12-15): no indexed act
@@ -1130,6 +1144,21 @@ def _date_warning(row) -> str | None:
         if c:
             w += f" The section's catchline was then: {c.group(1).strip()}"
         return w
+    # hand-ruled version chains (JT 2026-12-28, version-corrections.jsonl)
+    if "text-not-held" in flags:
+        end = _row_get(row, "effective_end")
+        return (f"This is a notation, not statutory text. The words in force from {start} until {end} are not "
+                f"held: {auth or 'an act'} changed the section on {start}, and no capture of the compiled Code "
+                f"shows the result. Read the acts.")
+    m = re.search(r"act-text:([^|]+)", flags)
+    if m:
+        return (f"This text is taken from the ACT, not from a capture of the compiled Code: {m.group(1).strip()} set out "
+                f"the whole section, and this is the section as that act printed it (struck words left out, added words "
+                f"kept). No capture of the Code shows these dates.")
+    m = re.search(r"composed-from:([^|]+)", flags)
+    if m:
+        return (f"This text is COMPOSED, not captured: it is the compiled section with the amendment made by "
+                f"{m.group(1).strip()} written in from the act. A later capture combines it with another act's change.")
     # the 2012 referendum on S.L. 2011 (sp.), ch. 580 (JT 2026-12-15): rows entered by hand
     if "referendum-suspended" in flags:
         return ("This is a notation, not statutory text: the section was SUSPENDED for this period by a "
@@ -1147,14 +1176,15 @@ def _date_warning(row) -> str | None:
     cap = inferred_floor_of(row)
     if cap and "act-1961-95:" in flags:
         return (f"Dated to the effective date ({start}) of {auth or 'the act'}, the last act of 1961-1995 "
-                f"the session-law index holds for this section. The text is the compiled Code's, first "
-                f"captured on {cap}; the act as printed in the session laws has the same words. The act was "
-                f"read by machine from scanned volumes and the index can miss an act, so for a date before "
-                f"{cap}, confirm against the session laws.")
+                f"found to touch this section. The text is the compiled Code's, first captured on {cap}; the "
+                f"act as printed in the session laws has the same words. That does not mean the words were new "
+                f"with the act. The session laws of 1961-1995 were read by machine from scanned volumes, which "
+                f"do not include the special sessions of 1981, 1991 and 1994, and an act can be missed. For a "
+                f"date before {cap}, confirm against the session laws.")
     if cap:
         return (f"The start of this version is INFERRED, not recorded. The text was first captured in the "
-                f"compiled Code on {cap}. It is served for dates back to 1997-01-01 because the session-law "
-                f"index, which begins with the 1997 session, holds no act that amended, created or repealed "
+                f"compiled Code on {cap}. It is served for dates back to 1997-01-01 because the index "
+                f"of 1997 and later session laws holds no act that amended, created or repealed "
                 f"the section before that capture. The index for 1997-2003 is read from the acts' text and can "
                 f"miss an act, and a code reviser's change would not appear in it. 1997-01-01 is where the "
                 f"index begins, not an effective date: the text may be older. For a date before {cap}, "

@@ -20,6 +20,17 @@ _DISPOSITION_WORDS = (
     "AFFIRMED", "REVERSED", "REMANDED", "VACATED", "DISMISSED", "MODIFIED",
     "REINSTATED", "GRANTED", "DENIED",
 )
+# Discipline and certified-question slips print their own outcomes ("SUSPENSION ORDERED.",
+# "CERTIFIED QUESTION ANSWERED."). Whole-line patterns, not words: "ORDERED" and "SUSPENDED"
+# also stand alone in the caps of an order's operative paragraphs.
+_OUTCOME_LINE = re.compile(
+    r"(?!IT IS |ORDERED)[A-Z ,]*(?:DISBARMENT|SUSPENSION|REPRIMAND|CENSURE|ADMONITION|DISCIPLINE|"
+    r"REINSTATEMENT|RESTITUTION|REFUND|PROBATION|REMAND|CONDITIONS)[A-Z ,]*(?:ORDERED|LIFTED|CONTINUED)"
+    r"|TRANSFER TO [A-Z ]+ STATUS(?: ORDERED)?"
+    r"|(?:DISBARRED|SUSPENDED|REPRIMANDED)"
+    r"|REMAND WITH INSTRUCTIONS"
+    r"|(?:CERTIFIED )?QUESTIONS? (?:NOT )?ANSWERED[A-Z ,]*"
+)
 
 
 def extract_disposition(text: str) -> str | None:
@@ -41,7 +52,7 @@ def extract_disposition(text: str) -> str | None:
         # All-caps line (letters/spaces/punctuation only) naming a disposition.
         if core != core.upper():
             continue
-        if not any(w in core for w in _DISPOSITION_WORDS):
+        if not (any(w in core for w in _DISPOSITION_WORDS) or _OUTCOME_LINE.fullmatch(core)):
             continue
         if re.fullmatch(r"[A-Z0-9 ,;.'\-/]+", core):
             # A long disposition wraps onto the next line(s) of the slip
@@ -50,10 +61,11 @@ def extract_disposition(text: str) -> str | None:
             # Join all-caps continuation lines until one ends with a period.
             j = k
             while not lines[j].endswith(".") and j + 1 < len(lines):
-                nxt = lines[j + 1]
-                if not nxt or nxt != nxt.upper() or not re.fullmatch(r"[A-Z0-9 ,;.'\-/]+", nxt):
+                step = 1 if lines[j + 1] or j + 2 >= len(lines) else 2  # double-spaced slip text
+                nxt = lines[j + step]
+                if not nxt or nxt.startswith("PER CURIAM") or nxt != nxt.upper() or not re.fullmatch(r"[A-Z0-9 ,;.'\-/]+", nxt):
                     break
-                j += 1
+                j += step
                 core = f"{core} {nxt.rstrip('.')}"
             return core
     return None

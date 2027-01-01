@@ -198,30 +198,10 @@ def create_jeac_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_jeac_changelog_batch ON changelog(batch);
 
-        -- FTS over number + digest + text (external-content, trigger-synced).
-        CREATE VIRTUAL TABLE IF NOT EXISTS jeac_opinions_fts USING fts5(
-            opinion_number,
-            digest,
-            text_content,
-            content='jeac_opinions',
-            content_rowid='id',
-            tokenize='porter unicode61'
-        );
-        CREATE TRIGGER IF NOT EXISTS jeac_opinions_ai AFTER INSERT ON jeac_opinions BEGIN
-            INSERT INTO jeac_opinions_fts(rowid, opinion_number, digest, text_content)
-            VALUES (new.id, new.opinion_number, COALESCE(new.digest,''), COALESCE(new.text_content,''));
-        END;
-        CREATE TRIGGER IF NOT EXISTS jeac_opinions_ad AFTER DELETE ON jeac_opinions BEGIN
-            INSERT INTO jeac_opinions_fts(jeac_opinions_fts, rowid, opinion_number, digest, text_content)
-            VALUES ('delete', old.id, old.opinion_number, COALESCE(old.digest,''), COALESCE(old.text_content,''));
-        END;
-        CREATE TRIGGER IF NOT EXISTS jeac_opinions_au AFTER UPDATE ON jeac_opinions BEGIN
-            INSERT INTO jeac_opinions_fts(jeac_opinions_fts, rowid, opinion_number, digest, text_content)
-            VALUES ('delete', old.id, old.opinion_number, COALESCE(old.digest,''), COALESCE(old.text_content,''));
-            INSERT INTO jeac_opinions_fts(rowid, opinion_number, digest, text_content)
-            VALUES (new.id, new.opinion_number, COALESCE(new.digest,''), COALESCE(new.text_content,''));
-        END;
     """)
+    # The search index, its content view and its triggers (rebuilds an index of an older form).
+    from . import search_index
+    search_index.JEAC.ensure(conn)
     # Additive migration (2026-12-18): CREATE TABLE IF NOT EXISTS won't alter an
     # existing table, and the opinions shipped before this column was added.
     cols = {r[1] for r in conn.execute("PRAGMA table_info(jeac_opinions)")}

@@ -1804,8 +1804,11 @@ def _prov_page(request: Request, name: str, citation: str, canon: str,
                      and (ver["effective_end"] is None or as_of < ver["effective_end"]))
             in_force = blocks[0]["text"] if blocks and len(blocks) > 1 else text
             term_uses: dict = {}
-            defterms_html = _defined_terms_html(conn, al, citation, in_force, as_of if dated else None,
-                                                term_uses)
+            defs_date = corpus.definitions_date(ver, as_of) if dated else None
+            defterms_html = _defined_terms_html(conn, al, citation, in_force, defs_date, term_uses)
+            if defterms_html and dated and defs_date != as_of:
+                defterms_html = ('<p class="date-warning">The definitions below are those held for January 1, 1997; '
+                                 'few are held for an earlier date.</p>' + defterms_html)
             if term_uses:
                 # the text in force carries a span on each use of a listed term
                 # (the later posted versions, rendered by the same call, do not)

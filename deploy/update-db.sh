@@ -122,7 +122,9 @@ else
   say "WARN: cannot resolve dest for pattern jury instructions DB — skipping"
 fi
 
-STAGE="$(mktemp -d "${TMPDIR:-/tmp}/ndlaw-db.XXXXXX")"
+# On disk, never /tmp: Ubuntu 26.04 mounts /tmp in memory (479 MB on this server),
+# and v4.6.0's first deploy failed there with "disk full" while unpacking.
+STAGE="$(mktemp -d "${TMPDIR:-/var/tmp}/ndlaw-db.XXXXXX")"
 chmod 755 "$STAGE"          # the service user copies out of it
 trap 'rm -rf "$STAGE"' EXIT
 cd "$STAGE"

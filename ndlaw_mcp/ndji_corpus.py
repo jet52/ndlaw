@@ -24,6 +24,8 @@ from pathlib import Path
 
 from platformdirs import user_data_path
 
+from . import excerpts
+
 NDJI_CORPUS = {"file": "ndji.db", "alias": "ndji",
                "label": "N.D. Pattern Jury Instructions (2026 edition)"}
 
@@ -189,12 +191,13 @@ def instruction_answer(conn: sqlite3.Connection, spec: dict, citation: str) -> d
 def search(conn: sqlite3.Connection, fts_query: str, limit: int) -> list[dict]:
     """Full-text hits for search_authority(corpus_name='ndji')."""
     conn.row_factory = sqlite3.Row
-    rows = conn.execute(
-        "SELECT i.citation, i.title, i.revision_year, "
-        "snippet(f.ndji_fts, 2, '>>>', '<<<', '…', 40) AS excerpt, "
-        "snippet(f.ndji_fts, -1, '>>>', '<<<', '…', 40) AS excerpt_any "
+    rows = excerpts.fetch(
+        conn,
+        "SELECT i.citation, i.title, i.revision_year, {excerpts} "
         "FROM ndji.ndji_fts f JOIN ndji.ndji_instructions i ON i.id = f.rowid "
-        "WHERE f.ndji_fts MATCH ? ORDER BY rank LIMIT ?", (fts_query, limit)).fetchall()
+        "WHERE f.ndji_fts MATCH ? ORDER BY rank LIMIT ?", (fts_query, limit),
+        {"excerpt": (2, ">>>", "<<<", "…", 40), "excerpt_any": (-1, ">>>", "<<<", "…", 40)},
+        table="f.ndji_fts", source="ndji.ndji_fts f")
     return [{"corpus": "ndji", "citation": r["citation"], "heading": r["title"],
              "revision_year": r["revision_year"], "effective_start": None, "is_current": True,
              "excerpt": r["excerpt"] if ">>>" in (r["excerpt"] or "") else r["excerpt_any"]}
